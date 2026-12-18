@@ -31,7 +31,7 @@
 // Tracker: VW1-04, VW1-06.
 
 use super::body_geometry::{self, Body, Placement, body_mesh, element_body};
-use super::entities::IfcEntity;
+use super::entities::{IfcEntity, PropertySet, PropertyValue};
 use super::pbr::PbrMaterial;
 use super::{IfcModel, MaterialInfo};
 use serde::{Deserialize, Serialize};
@@ -102,18 +102,61 @@ pub struct Node {
     pub extras: Option<NodeExtras>,
 }
 
-/// Identity the viewer needs on every drawable node: the
-/// `model.entities` index behind it and its IFC type. The viewer
-/// reads these as `userData.entityIndex` / `userData.ifcType` to
-/// drive picking, selection highlight, and category visibility —
-/// all three of which were inert while the nodes carried no
-/// extras at all.
+/// Identity and body provenance the viewer needs on every drawable node: the
+/// `model.entities` index, Revit ElementId, IFC type and the diagnostics that
+/// distinguish a recovered body from a fallback. Loaders expose these fields
+/// as `userData`, driving picking, category visibility and overview filtering.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeExtras {
     #[serde(rename = "entityIndex")]
     pub entity_index: usize,
     #[serde(rename = "ifcType")]
     pub ifc_type: String,
+    /// Revit ElementId (the IFC Tag), where the decoded element has one.
+    #[serde(default, rename = "elementId", skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<String>,
+    /// The final body's provenance, copied from the export model so a viewer
+    /// can distinguish native/saved geometry from an explicit fallback box.
+    #[serde(
+        default,
+        rename = "bodySource",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body_source: Option<String>,
+    /// Why a candidate kept its fallback body instead of Saved graphics.
+    /// This is diagnostics data, not a licence for a viewer to draw a partial
+    /// mesh: the exporter remains fail-closed.
+    #[serde(
+        default,
+        rename = "savedMeshRefusal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved_mesh_refusal: Option<String>,
+}
+
+fn node_extras(
+    entity_index: usize,
+    ifc_type: &str,
+    element_id: Option<&str>,
+    property_set: Option<&PropertySet>,
+) -> NodeExtras {
+    let text = |name: &str| {
+        property_set?.properties.iter().find_map(|property| {
+            (property.name == name)
+                .then_some(&property.value)
+                .and_then(|value| match value {
+                    PropertyValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+        })
+    };
+    NodeExtras {
+        entity_index,
+        ifc_type: ifc_type.into(),
+        element_id: element_id.map(str::to_owned),
+        body_source: text("BodySource"),
+        saved_mesh_refusal: text("SavedMeshRefusal"),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -564,6 +607,7 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
             name,
             type_guid,
             material_index,
+            property_set,
             location_feet,
             rotation_radians,
             ..
@@ -576,6 +620,12 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
             continue;
         }
         let placement = Placement::new(*location_feet, *rotation_radians);
+        let extras = node_extras(
+            entity_index,
+            ifc_type,
+            type_guid.as_deref(),
+            property_set.as_ref(),
+        );
         let body = element_body(ent, &model.representation_maps);
         let (c, s) = (placement.cos as f32, placement.sin as f32);
         let [tx, ty, tz] = placement.origin.map(|v| v as f32);
@@ -671,10 +721,7 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                         mesh: Some(mesh_idx),
                         matrix: Some(body_matrix),
                         children: Vec::new(),
-                        extras: Some(NodeExtras {
-                            entity_index,
-                            ifc_type: ifc_type.clone(),
-                        }),
+                        extras: Some(extras.clone()),
                     });
                     scene_nodes.push(node_idx);
                 }
@@ -846,10 +893,7 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                         mesh: Some(mesh_idx),
                         matrix: Some(matrix),
                         children: Vec::new(),
-                        extras: Some(NodeExtras {
-                            entity_index,
-                            ifc_type: ifc_type.clone(),
-                        }),
+                        extras: Some(extras.clone()),
                     });
                     scene_nodes.push(node_idx);
                 }
@@ -868,10 +912,7 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
             mesh,
             matrix,
             children: Vec::new(),
-            extras: Some(NodeExtras {
-                entity_index,
-                ifc_type: ifc_type.clone(),
-            }),
+            extras: Some(extras),
         });
         scene_nodes.push(node_idx);
     }
@@ -1270,7 +1311,8 @@ fn pad_to_4(buf: &mut Vec<u8>) {
 // swallowed. Each is a case below; no file or other I/O is involved.
 #[cfg(test)]
 mod tests {
-    use super::{GltfDocument, write_glb, write_glb_to};
+    use super::{GltfDocument, node_extras, write_glb, write_glb_to};
+    use crate::ifc::entities::{Property, PropertySet, PropertyValue};
     use std::io::{self, Write};
 
     /// A document whose JSON text is `extra` bytes longer than the empty one.
@@ -1292,6 +1334,43 @@ mod tests {
 
     fn le(bytes: &[u8]) -> usize {
         u32::from_le_bytes(bytes.try_into().expect("four bytes")) as usize
+    }
+
+    #[test]
+    fn node_extras_carry_body_provenance_and_saved_mesh_refusal() {
+        let set = PropertySet {
+            name: "RvtElementRecord".into(),
+            properties: vec![
+                Property {
+                    name: "BodySource".into(),
+                    value: PropertyValue::Text("partition_element_record_bbox".into()),
+                },
+                Property {
+                    name: "SavedMeshRefusal".into(),
+                    value: PropertyValue::Text("partial: unsupported surface HermiteSurf".into()),
+                },
+            ],
+        };
+
+        let extras = node_extras(17, "IFCROOF", Some("19800476"), Some(&set));
+        assert_eq!(extras.entity_index, 17);
+        assert_eq!(extras.ifc_type, "IFCROOF");
+        assert_eq!(extras.element_id.as_deref(), Some("19800476"));
+        assert_eq!(
+            extras.body_source.as_deref(),
+            Some("partition_element_record_bbox")
+        );
+        assert_eq!(
+            extras.saved_mesh_refusal.as_deref(),
+            Some("partial: unsupported surface HermiteSurf")
+        );
+        let json = serde_json::to_value(extras).expect("serialize extras");
+        assert_eq!(json["elementId"], "19800476");
+        assert_eq!(json["bodySource"], "partition_element_record_bbox");
+        assert_eq!(
+            json["savedMeshRefusal"],
+            "partial: unsupported surface HermiteSurf"
+        );
     }
 
     #[test]
