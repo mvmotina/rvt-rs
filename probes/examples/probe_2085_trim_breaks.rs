@@ -205,8 +205,13 @@
 //!
 //! Usage:
 //! ```text
-//!   cargo run --profile ci -p rvt-probes --example probe_2085_trim_breaks -- MODEL.rvt
+//!   cargo run --profile ci -p rvt-probes --example probe_2085_trim_breaks -- \
+//!     MODEL.rvt [--large-model] [--element-id ID]...
 //! ```
+//! With one or more `--element-id` values, only those owning element graphs and
+//! the symbols they reach are decoded. The scaffold export still reads the
+//! document so the ids can be checked, but the expensive saved-graphics pass is
+//! bounded to the requested targets.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -226,6 +231,43 @@ use rvt::research::native_saved_mesh::{pointer, ring_gaps};
 
 const DISCONNECTED: &str = "disconnected parametric trim in model coordinates";
 const POLYGON: &str = "a trim loop does not close in the surface's parameters";
+
+fn arguments() -> Result<(String, BTreeSet<u64>, bool)> {
+    let mut path = None;
+    let mut selected = BTreeSet::new();
+    let mut large_model = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        if argument == "--large-model" {
+            large_model = true;
+        } else if argument == "--element-id" {
+            let value = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--element-id needs a value"))?;
+            selected.insert(
+                value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid ElementId {value:?}"))?,
+            );
+        } else if let Some(value) = argument.strip_prefix("--element-id=") {
+            selected.insert(
+                value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid ElementId {value:?}"))?,
+            );
+        } else if argument.starts_with("--") {
+            anyhow::bail!("unknown option {argument:?}");
+        } else if path.replace(argument).is_some() {
+            anyhow::bail!("more than one model path was supplied");
+        }
+    }
+    let path = path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "usage: probe_2085_trim_breaks MODEL.rvt [--large-model] [--element-id ID]..."
+        )
+    })?;
+    Ok((path, selected, large_model))
+}
 
 fn identifier(value: &Fv) -> Option<i64> {
     if let Some(n) = value.as_i64() {
@@ -1888,17 +1930,19 @@ fn boundary_pass(
 }
 
 fn main() -> Result<()> {
-    let path = std::env::args()
-        .skip(1)
-        .find(|a| !a.starts_with("--"))
-        .ok_or_else(|| anyhow::anyhow!("usage: probe_2085_trim_breaks MODEL.rvt"))?;
-    let mut rf = RevitFile::open_with_limits(&path, rvt::cli::open_limits(None, None, false))?;
+    let (path, requested_ids, large_model) = arguments()?;
+    let mut rf =
+        RevitFile::open_with_limits(&path, rvt::cli::open_limits(None, None, large_model))?;
+    let mut walker_limits = rvt::walker::WalkerLimits::default();
+    if large_model {
+        walker_limits.max_scan_bytes = rvt::cli::LARGE_MODEL_MAX_INFLATE_BYTES;
+    }
     let model = rvt::ifc::RvtDocExporter.export_with_mode_and_limits(
         &mut rf,
         rvt::ifc::ExportQualityMode::Scaffold,
-        rvt::walker::WalkerLimits::default(),
+        walker_limits,
     )?;
-    let ids: BTreeSet<u64> = model
+    let model_ids: BTreeSet<u64> = model
         .entities
         .iter()
         .filter_map(|entity| match entity {
@@ -1909,6 +1953,15 @@ fn main() -> Result<()> {
             _ => None,
         })
         .collect();
+    let ids = if requested_ids.is_empty() {
+        model_ids
+    } else {
+        let missing: Vec<u64> = requested_ids.difference(&model_ids).copied().collect();
+        if !missing.is_empty() {
+            anyhow::bail!("ElementId(s) not exported by the scaffold model: {missing:?}");
+        }
+        requested_ids
+    };
     let mut options = native_document::Options {
         selected_ids: ids,
         channels: BTreeSet::from([103]),
