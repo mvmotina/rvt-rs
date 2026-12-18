@@ -49,7 +49,7 @@ fn single_sided(owner: usize, successor: usize, from: [f64; 2], to: [f64; 2]) ->
     )
 }
 
-fn object_graph<const N: usize>(records: [(&str, Value); N]) -> ObjectGraph {
+fn object_graph(records: impl IntoIterator<Item = (&'static str, Value)>) -> ObjectGraph {
     let objects: Vec<_> = records
         .into_iter()
         .enumerate()
@@ -64,7 +64,110 @@ fn object_graph<const N: usize>(records: [(&str, Value); N]) -> ObjectGraph {
         .expect("generated face graph")
 }
 
-fn hermite_perimeter(gap: f64, returning_cubic: bool) -> ObjectGraph {
+fn hermite_patch(origin: [f64; 3], du: [f64; 3], dv: [f64; 3]) -> Value {
+    let nodes = [0., 1.]
+        .into_iter()
+        .flat_map(|v| {
+            [0., 1.].map(move |u| {
+                let point = std::array::from_fn::<_, 3, _>(|axis| {
+                    origin[axis] + u * du[axis] + v * dv[axis]
+                });
+                json!({
+                    "m_iPoint": point,
+                    "m_iTangent": [du, dv],
+                    "m_iMixedDer": [0., 0., 0.],
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "m_uParams": [0.,1.], "m_vParams": [0.,1.],
+        "m_periodic": [false,false], "m_orientFlag": true,
+        "m_Envelope": {"m_corners":[[0.,0.],[1.,1.]]},
+        "m_NodeArray": nodes,
+    })
+}
+
+fn hermite_patch_graph(patches: Vec<([f64; 3], [f64; 3], [f64; 3], Vec<[f64; 2]>)>) -> ObjectGraph {
+    let mut next = 1usize;
+    let faces = patches
+        .iter()
+        .map(|(_, _, _, trim)| {
+            let face = next;
+            next += 3 + trim.len();
+            face
+        })
+        .collect::<Vec<_>>();
+    let mut records = vec![(
+        "Geometry",
+        json!({"m_pFaces": faces.iter().map(|face| reference(Some(*face))).collect::<Vec<_>>() }),
+    )];
+    for (face, (origin, du, dv, trim)) in faces.into_iter().zip(patches) {
+        let surface = face + 1;
+        let ring = face + 2;
+        let first = face + 3;
+        records.extend([
+            ("Face", face_fields(surface, ring)),
+            ("HermiteSurf", hermite_patch(origin, du, dv)),
+            ("EdgeLoop", ring_fields(face, first)),
+        ]);
+        for (index, (&from, &to)) in trim
+            .iter()
+            .zip(trim.iter().cycle().skip(1))
+            .take(trim.len())
+            .enumerate()
+        {
+            let successor = if index + 1 == trim.len() {
+                ring
+            } else {
+                first + index + 1
+            };
+            records.push(("Edge", single_sided(face, successor, from, to)));
+        }
+    }
+    object_graph(records)
+}
+
+/// Six independently stored exact Hermite patches whose welded triangles make
+/// a consistently wound unit cube. Optionally add a disconnected double-sided
+/// triangle: its edges pair, but its component has zero volume. The graph
+/// shares no edge objects, so body admission cannot rely on pointer identity.
+fn closed_hermite_box(with_double_sheet: bool) -> ObjectGraph {
+    let square = vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    let triangle = vec![[0., 0.], [1., 0.], [0., 1.]];
+    let mut patches = vec![
+        // origin, du, dv; cross(du, dv) points out of the cube.
+        ([0., 0., 0.], [0., 1., 0.], [1., 0., 0.], square.clone()),
+        ([0., 0., 1.], [1., 0., 0.], [0., 1., 0.], square.clone()),
+        ([0., 0., 0.], [1., 0., 0.], [0., 0., 1.], square.clone()),
+        ([0., 1., 0.], [0., 0., 1.], [1., 0., 0.], square.clone()),
+        ([0., 0., 0.], [0., 0., 1.], [0., 1., 0.], square.clone()),
+        ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.], square),
+    ];
+    if with_double_sheet {
+        patches.extend([
+            // The same triangle after the 1e-6-foot weld, once each way
+            // round. Before welding its reverse lies 0.4e-6 feet above it,
+            // so original-coordinate volume must not qualify this sheet.
+            ([0., 0., 2.], [1., 0., 0.], [0., 1., 0.], triangle.clone()),
+            ([0., 0., 2. + 0.4e-6], [0., 1., 0.], [1., 0., 0.], triangle),
+        ]);
+    }
+    hermite_patch_graph(patches)
+}
+
+/// One open exact surface plus a second patch only 0.4e-6 feet wide. The
+/// latter's triangles collapse at the admission weld and must be removed from
+/// the same primitives later emitted, not merely ignored by the gate.
+fn exact_with_weld_degenerate_patch() -> ObjectGraph {
+    let square = vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    hermite_patch_graph(vec![
+        ([0., 0., 0.], [1., 0., 0.], [0., 1., 0.], square.clone()),
+        ([0., 0., 2.], [0.4e-6, 0., 0.], [0., 1., 0.], square),
+    ])
+}
+
+fn hermite_perimeter_graph(gap: f64, returning_cubic: bool, with_exact_patch: bool) -> ObjectGraph {
     const FACE: usize = 1;
     const SURFACE: usize = 2;
     const RING: usize = 3;
@@ -93,8 +196,12 @@ fn hermite_perimeter(gap: f64, returning_cubic: bool) -> ObjectGraph {
             })
         })
         .collect();
-    object_graph([
-        ("Geometry", json!({"m_pFaces": [reference(Some(FACE))]})),
+    let exact_face = 9usize;
+    let mut records = vec![
+        (
+            "Geometry",
+            json!({"m_pFaces": if with_exact_patch { vec![reference(Some(FACE)), reference(Some(exact_face))] } else { vec![reference(Some(FACE))] }}),
+        ),
         ("Face", face_fields(SURFACE, RING)),
         (
             "HermiteSurf",
@@ -113,7 +220,38 @@ fn hermite_perimeter(gap: f64, returning_cubic: bool) -> ObjectGraph {
         ),
         ("Edge", single_sided(FACE, FIRST + 4, [1., 1.], [0., 1.])),
         ("Edge", single_sided(FACE, RING, [0., 1.], [0., 0.])),
-    ])
+    ];
+    if with_exact_patch {
+        let surface = exact_face + 1;
+        let ring = exact_face + 2;
+        let first = exact_face + 3;
+        records.extend([
+            ("Face", face_fields(surface, ring)),
+            (
+                "HermiteSurf",
+                hermite_patch([0., 0., 1.], [1., 0., 0.], [0., 1., 0.]),
+            ),
+            ("EdgeLoop", ring_fields(exact_face, first)),
+            (
+                "Edge",
+                single_sided(exact_face, first + 1, [0., 0.], [1., 0.]),
+            ),
+            (
+                "Edge",
+                single_sided(exact_face, first + 2, [1., 0.], [1., 1.]),
+            ),
+            (
+                "Edge",
+                single_sided(exact_face, first + 3, [1., 1.], [0., 1.]),
+            ),
+            ("Edge", single_sided(exact_face, ring, [0., 1.], [0., 0.])),
+        ]);
+    }
+    object_graph(records)
+}
+
+fn hermite_perimeter(gap: f64, returning_cubic: bool) -> ObjectGraph {
+    hermite_perimeter_graph(gap, returning_cubic, false)
 }
 
 const RECOVERY: &str = "RVT_2085_HERMITE_RECOVERY";
@@ -124,7 +262,20 @@ fn generated_hermite_graph_requires_perimeter_repair() {
 
     const CASE: &str = "RVT_TEST_GENERATED_HERMITE_RECOVERY";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["off", "repaired", "exact", "wide", "overlap", "returning"] {
+        for case in [
+            "off",
+            "repaired",
+            "exact",
+            "exact_opt_in",
+            "exact_degenerate_opt_in",
+            "closed_exact_opt_in",
+            "closed_plus_sheet_opt_in",
+            "mixed",
+            "mixed_opt_in",
+            "wide",
+            "overlap",
+            "returning",
+        ] {
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .args([
@@ -134,10 +285,21 @@ fn generated_hermite_graph_requires_perimeter_repair() {
                 ])
                 .env(CASE, case)
                 .env_remove(RECOVERY)
+                .env_remove("RVT_2085_EXACT_HERMITE_RECOVERY")
                 .env_remove("RVT_2085_HERMITE_PERIMETER")
                 .env_remove("RVT_2085_NARROW_TRIM_STRIP");
             if case != "off" {
                 child.env(RECOVERY, "1");
+            }
+            if matches!(
+                case,
+                "exact_opt_in"
+                    | "exact_degenerate_opt_in"
+                    | "closed_exact_opt_in"
+                    | "closed_plus_sheet_opt_in"
+                    | "mixed_opt_in"
+            ) {
+                child.env("RVT_2085_EXACT_HERMITE_RECOVERY", "1");
             }
             let output = child.output().expect("run the generated graph test");
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -152,17 +314,33 @@ fn generated_hermite_graph_requires_perimeter_repair() {
     };
 
     let gap = match case.as_str() {
-        "off" | "repaired" | "returning" => 5e-7,
-        "exact" => 0.,
+        "off" | "repaired" | "returning" | "mixed" | "mixed_opt_in" => 5e-7,
+        "exact"
+        | "exact_opt_in"
+        | "exact_degenerate_opt_in"
+        | "closed_exact_opt_in"
+        | "closed_plus_sheet_opt_in" => 0.,
         "wide" => 2e-6,
         "overlap" => -5e-7,
         _ => panic!("unknown generated graph case"),
     };
-    let graph = hermite_perimeter(gap, case == "returning");
+    let graph = if case == "exact_degenerate_opt_in" {
+        exact_with_weld_degenerate_patch()
+    } else if matches!(case.as_str(), "mixed" | "mixed_opt_in") {
+        hermite_perimeter_graph(gap, false, true)
+    } else if matches!(
+        case.as_str(),
+        "closed_exact_opt_in" | "closed_plus_sheet_opt_in"
+    ) {
+        closed_hermite_box(case == "closed_plus_sheet_opt_in")
+    } else {
+        hermite_perimeter(gap, case == "returning")
+    };
     let result = graphics(&graph);
     match case.as_str() {
         "repaired" => {
             assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            assert!(!result.has_exact_hermite_recovery);
             let [mesh] = result.primitives.as_slice() else {
                 panic!("the repaired graph must draw one face");
             };
@@ -181,7 +359,39 @@ fn generated_hermite_graph_requires_perimeter_repair() {
                 "repaired unit square has area {area}"
             );
         }
+        "closed_exact_opt_in" => {
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            assert!(result.has_exact_hermite_recovery);
+            assert_eq!(result.primitives.len(), 6);
+            assert_eq!(
+                result
+                    .primitives
+                    .iter()
+                    .map(|primitive| primitive.triangles.len())
+                    .sum::<usize>(),
+                12
+            );
+            let mut bounds = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+            let mut volume_six = 0.;
+            for primitive in &result.primitives {
+                for point in &primitive.vertices {
+                    for axis in 0..3 {
+                        bounds[0][axis] = bounds[0][axis].min(point[axis]);
+                        bounds[1][axis] = bounds[1][axis].max(point[axis]);
+                    }
+                }
+                for &[a, b, c] in &primitive.triangles {
+                    let [a, b, c] = [a, b, c].map(|i| primitive.vertices[i as usize]);
+                    volume_six += a[0] * (b[1] * c[2] - b[2] * c[1])
+                        + a[1] * (b[2] * c[0] - b[0] * c[2])
+                        + a[2] * (b[0] * c[1] - b[1] * c[0]);
+                }
+            }
+            assert_eq!(bounds, [[0.; 3], [1.; 3]]);
+            assert!((volume_six.abs() / 6. - 1.).abs() < 1e-10);
+        }
         "off" => {
+            assert!(!result.has_exact_hermite_recovery);
             assert!(result.primitives.is_empty());
             assert!(
                 result
@@ -192,8 +402,9 @@ fn generated_hermite_graph_requires_perimeter_repair() {
                 result.diagnostics
             );
         }
-        "exact" => {
-            assert_eq!(result.primitives.len(), 1);
+        "exact" | "mixed" => {
+            assert!(!result.has_exact_hermite_recovery);
+            assert_eq!(result.primitives.len(), if case == "exact" { 1 } else { 2 });
             assert!(
                 result
                     .diagnostics
@@ -201,6 +412,73 @@ fn generated_hermite_graph_requires_perimeter_repair() {
                     .any(|d| d.contains("Hermite surface outside the coordinated repair scope")),
                 "{:?}",
                 result.diagnostics
+            );
+        }
+        "closed_plus_sheet_opt_in" => {
+            assert!(!result.has_exact_hermite_recovery);
+            assert_eq!(result.primitives.len(), 8);
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("finite consistently wound edge-manifold with boundary")),
+                "{:?}",
+                result.diagnostics
+            );
+        }
+        "exact_opt_in" | "mixed_opt_in" => {
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            assert!(result.has_exact_hermite_recovery);
+            assert_eq!(
+                result.primitives.len(),
+                if case == "exact_opt_in" { 1 } else { 2 }
+            );
+        }
+        "exact_degenerate_opt_in" => {
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            assert!(result.has_exact_hermite_recovery);
+            assert_eq!(result.primitives.len(), 2);
+            assert!(
+                result
+                    .primitives
+                    .iter()
+                    .any(|primitive| primitive.triangles.is_empty()),
+                "the weld-collapsed patch was not removed: {:?}",
+                result
+                    .primitives
+                    .iter()
+                    .map(|primitive| primitive.triangles.len())
+                    .collect::<Vec<_>>()
+            );
+            assert!(result.primitives.iter().all(|primitive| {
+                !primitive.triangles.is_empty()
+                    || (primitive.vertices.is_empty() && primitive.normals.is_empty())
+            }));
+            assert!(
+                result
+                    .primitives
+                    .iter()
+                    .all(|primitive| { primitive.vertices.iter().all(|point| point[2] < 1.) })
+            );
+            for primitive in &result.primitives {
+                let mut referenced = vec![false; primitive.vertices.len()];
+                for triangle in &primitive.triangles {
+                    for &index in triangle {
+                        referenced[index as usize] = true;
+                    }
+                }
+                assert!(
+                    referenced.into_iter().all(|is_referenced| is_referenced),
+                    "an admitted exact body kept a vertex outside its indexed triangles"
+                );
+            }
+            assert!(
+                result
+                    .primitives
+                    .iter()
+                    .map(|primitive| primitive.triangles.len())
+                    .sum::<usize>()
+                    > 0
             );
         }
         _ => {

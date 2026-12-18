@@ -7,7 +7,7 @@
 mod saved_recovery_fixture;
 
 use rvt::control::{CancelToken, Stage, WalkerControl};
-use rvt::ifc::entities::{BrepTriangle, IfcEntity, SolidShape};
+use rvt::ifc::entities::{BrepTriangle, IfcEntity, Property, PropertyValue, SolidShape};
 use rvt::ifc::saved_meshes::{
     SavedMeshLimits, SavedMeshRecovery, SavedMeshReport, SavedMeshScope,
     attach_scoped_with_control, attach_scoped_with_limits_and_control,
@@ -91,6 +91,32 @@ fn legacy(
 
 #[test]
 fn generated_hermite_file_distinguishes_recovery_requests() {
+    const EXACT_SCOPE_CHILD: &str = "RVT_TEST_EXACT_HERMITE_REQUEST_SCOPE";
+    if std::env::var_os(EXACT_SCOPE_CHILD).is_some() {
+        let mut file = RevitFile::open_bytes(saved_recovery_fixture::synthetic_exact_file())
+            .expect("open generated exact Hermite file");
+        let mut model = saved_recovery_fixture::exact_boxed_model(Some(0.001));
+        let report = attach_scoped_with_limits_recovery_and_control(
+            &mut file,
+            &mut model,
+            SavedMeshScope::All,
+            SavedMeshLimits::default(),
+            SavedMeshRecovery::SharedBoundary,
+            &WalkerControl::default(),
+        )
+        .expect("explicit SharedBoundary request");
+        assert_eq!(
+            report.replaced, 0,
+            "ambient exact switch leaked into request"
+        );
+        assert!(
+            !serde_json::to_string(&model)
+                .unwrap()
+                .contains("ExactHermiteRecovery")
+        );
+        return;
+    }
+
     let mut file = RevitFile::open_bytes(saved_recovery_fixture::synthetic_file())
         .expect("open generated Saved graphics file");
     let body = saved_recovery_fixture::boxed_model();
@@ -157,14 +183,156 @@ fn generated_hermite_file_distinguishes_recovery_requests() {
         (area - 1.).abs() < 1e-10,
         "recovered unit-square area {area}"
     );
+
+    const BOUNDS_10_MM_FEET: f64 = 0.01 / 0.3048;
+    const POLICY: &str = "exact-hermite-edge-boundary-record-aabb-10mm-v1";
+    let mut exact_file = RevitFile::open_bytes(saved_recovery_fixture::synthetic_exact_file())
+        .expect("open generated exact Hermite file");
+    let mut exact_attach = |mut model: IfcModel, recovery| {
+        let report = attach_scoped_with_limits_recovery_and_control(
+            &mut exact_file,
+            &mut model,
+            SavedMeshScope::All,
+            SavedMeshLimits::default(),
+            recovery,
+            &WalkerControl::default(),
+        )
+        .expect("attach generated exact Hermite face");
+        (model, report)
+    };
+
+    let below = exact_attach(
+        saved_recovery_fixture::exact_boxed_model(Some(BOUNDS_10_MM_FEET - 1e-6)),
+        SavedMeshRecovery::ExactHermite,
+    );
+    assert_eq!(below.1.replaced, 1, "a delta below 10 mm must pass");
+
+    let mut at_limit = saved_recovery_fixture::exact_boxed_model(Some(BOUNDS_10_MM_FEET));
+    let IfcEntity::BuildingElement {
+        property_set: Some(set),
+        ..
+    } = &mut at_limit.entities[0]
+    else {
+        panic!("exact control lost its property set");
+    };
+    set.properties.push(Property {
+        name: "SavedMeshRefusal".into(),
+        value: PropertyValue::Text("stale refusal".into()),
+    });
+    let accepted = exact_attach(at_limit, SavedMeshRecovery::ExactHermite);
+    assert_eq!(accepted.1.replaced, 1, "the exact 10 mm boundary must pass");
+    assert_eq!(accepted.1.partial, 0);
+    let IfcEntity::BuildingElement {
+        solid_shape: Some(SolidShape::TriangulatedFaceSet { triangles, .. }),
+        property_set: Some(set),
+        ..
+    } = &accepted.0.entities[0]
+    else {
+        panic!("accepted exact Hermite body was not attached");
+    };
+    assert!(!triangles.is_empty());
+    let text = |name: &str| {
+        set.properties.iter().find_map(|property| {
+            (property.name == name)
+                .then_some(&property.value)
+                .and_then(|value| match value {
+                    PropertyValue::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+        })
+    };
+    assert_eq!(text("BodySource"), Some("saved_graphics_mesh"));
+    assert_eq!(text("ExactHermiteRecovery"), Some(POLICY));
+    assert_eq!(
+        text("SavedMeshRefusal"),
+        None,
+        "accepted body kept a stale refusal"
+    );
+
+    let above = exact_attach(
+        saved_recovery_fixture::exact_boxed_model(Some(BOUNDS_10_MM_FEET + 1e-6)),
+        SavedMeshRecovery::ExactHermite,
+    );
+    assert_eq!(above.1.replaced, 0, "a delta above 10 mm must fail");
+    assert_eq!(above.1.partial, 1);
+    assert!(matches!(
+        &above.0.entities[0],
+        IfcEntity::BuildingElement {
+            solid_shape: None,
+            extrusion: Some(_),
+            ..
+        }
+    ));
+    let above_json = serde_json::to_string(&above.0).unwrap();
+    assert!(above_json.contains("differs from the record-box body bounds"));
+    assert!(!above_json.contains("ExactHermiteRecovery"));
+
+    let no_body = exact_attach(
+        saved_recovery_fixture::exact_boxed_model(None),
+        SavedMeshRecovery::ExactHermite,
+    );
+    assert_eq!(no_body.1.replaced, 0);
+    assert_eq!(no_body.1.partial, 1);
+    let no_body_json = serde_json::to_string(&no_body.0).unwrap();
+    assert!(no_body_json.contains("no unique finite record-box body"));
+    assert!(!no_body_json.contains("ExactHermiteRecovery"));
+
+    let mut wrong_source = saved_recovery_fixture::exact_boxed_model(Some(0.001));
+    let IfcEntity::BuildingElement {
+        property_set: Some(set),
+        ..
+    } = &mut wrong_source.entities[0]
+    else {
+        panic!("exact wrong-source control lost its property set");
+    };
+    let body_source = set
+        .properties
+        .iter_mut()
+        .find(|property| property.name == "BodySource")
+        .expect("record body source");
+    body_source.value = PropertyValue::Text("partition_family_instance_turned_box".into());
+    let wrong_source = exact_attach(wrong_source, SavedMeshRecovery::ExactHermite);
+    assert_eq!(wrong_source.1.replaced, 0);
+    assert_eq!(wrong_source.1.partial, 1);
+    let wrong_source_json = serde_json::to_string(&wrong_source.0).unwrap();
+    assert!(wrong_source_json.contains("no unique finite record-box body"));
+    assert!(!wrong_source_json.contains("ExactHermiteRecovery"));
+
+    // Replaying an already accepted body does not make it a record-box
+    // candidate again and must preserve its committed provenance marker.
+    let accepted_json = serde_json::to_vec(&accepted.0).unwrap();
+    let replayed = exact_attach(accepted.0.clone(), SavedMeshRecovery::Standard);
+    assert_eq!(replayed.1, SavedMeshReport::default());
+    assert_eq!(serde_json::to_vec(&replayed.0).unwrap(), accepted_json);
+
+    // An explicit request overrides ambient compatibility switches. Run in a
+    // fresh process because those switches are cached on first use.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "saved_mesh_limits::generated_hermite_file_distinguishes_recovery_requests",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(EXACT_SCOPE_CHILD, "1")
+        .env("RVT_2085_HERMITE_RECOVERY", "1")
+        .env("RVT_2085_EXACT_HERMITE_RECOVERY", "1")
+        .output()
+        .expect("run exact request-scope child");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
 fn public_samples_keep_saved_recovery_within_the_attach_request() {
     const CHILD: &str = "RVT_TEST_SAVED_RECOVERY_REQUEST";
     const RESULT: &str = "saved-recovery-request ";
-    const SWITCHES: [&str; 6] = [
+    const SWITCHES: [&str; 7] = [
         "RVT_2085_HERMITE_RECOVERY",
+        "RVT_2085_EXACT_HERMITE_RECOVERY",
         "RVT_2085_SHARED_PLANE_ANCHOR",
         "RVT_2085_SHARED_CHORD_SUBDIVISIONS",
         "RVT_2085_HERMITE_PERIMETER",

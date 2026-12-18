@@ -980,6 +980,18 @@ pub(crate) fn hermite_recovery_enabled() -> bool {
     })
 }
 
+/// Whether an owner whose Hermite trims already close exactly, without the
+/// coordinated perimeter repair, may use its decoded surface. This deliberately
+/// extends the experimental `RVT_2085_HERMITE_RECOVERY` route only: the ordinary
+/// saved-mesh path remains fail-closed, and callers can measure the exact-only
+/// bodies independently before widening the supported corpus.
+fn exact_hermite_recovery_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    recovery::exact_hermite_enabled(|| {
+        *ON.get_or_init(|| std::env::var_os("RVT_2085_EXACT_HERMITE_RECOVERY").is_some())
+    })
+}
+
 fn shared_chord_subdivisions_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     recovery::switch_enabled(|| {
@@ -2530,7 +2542,7 @@ fn face_indexed(
     g: &ObjectGraph,
     index: &PointerIndex<'_>,
     fi: usize,
-    hermite_perimeter: Option<&mut Option<bool>>,
+    hermite_exact_only: Option<&mut Option<bool>>,
 ) -> Result<Option<FaceMesh>> {
     let f = g.objects.get(fi).context("face index")?;
     ensure!(f.class_name == "Face", "not Face");
@@ -2553,9 +2565,12 @@ fn face_indexed(
     }
     // `HermiteSurf` (RE-460) is routed only behind `RVT_2085_HERMITE_RECOVERY`, as its
     // bodies are measured against Revit's exports on the contributor's family alone (#2085).
-    if let Some(evidence) = hermite_perimeter.filter(|_| p.class_name == "HermiteSurf") {
+    if let Some(evidence) = hermite_exact_only.filter(|_| p.class_name == "HermiteSurf") {
         let (mesh, repaired) = crate::native_parametric_mesh::face_with_perimeter_evidence(g, fi)?;
-        *evidence = Some(evidence.unwrap_or(false) || repaired);
+        // One repaired face must not hide an exact-only face beside it. The
+        // owner requires the wider policy if any Hermite perimeter needed no
+        // coordinated repair.
+        *evidence = Some(evidence.unwrap_or(false) || !repaired);
         return Ok(Some(mesh));
     }
     if matches!(p.class_name.as_str(), "SurfRev" | "RuledSurf" | "ConeSurf") {
@@ -4062,12 +4077,63 @@ pub struct Primitive {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+/// Keep only vertices referenced by this primitive's triangles and remap the
+/// indices to the compacted arrays. Exact-body admission uses this for every
+/// companion primitive: bounds validation and the downstream writer must see
+/// the same point set, including primitives owned by another resolved graph.
+fn compact_referenced_vertices(primitive: &mut Primitive) -> bool {
+    let old_vertex_count = primitive.vertices.len();
+    let per_vertex_normals = primitive.normals.len() == old_vertex_count;
+    if !per_vertex_normals && !primitive.normals.is_empty() {
+        return false;
+    }
+    let used = primitive
+        .triangles
+        .iter()
+        .flat_map(|triangle| triangle.iter().map(|index| *index as usize))
+        .collect::<BTreeSet<_>>();
+    if used.iter().any(|&index| index >= old_vertex_count) {
+        return false;
+    }
+    let mut remap = vec![u32::MAX; old_vertex_count];
+    let mut vertices = Vec::with_capacity(used.len());
+    let mut normals = Vec::with_capacity(used.len());
+    for old in used {
+        let Ok(new) = u32::try_from(vertices.len()) else {
+            return false;
+        };
+        remap[old] = new;
+        vertices.push(primitive.vertices[old]);
+        if per_vertex_normals {
+            normals.push(primitive.normals[old]);
+        }
+    }
+    for triangle in &mut primitive.triangles {
+        for index in triangle {
+            let mapped = remap[*index as usize];
+            if mapped == u32::MAX {
+                return false;
+            }
+            *index = mapped;
+        }
+    }
+    primitive.vertices = vertices;
+    primitive.normals = normals;
+    true
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct GraphicsMeshes {
     /// A successfully decoded face used a null ruled-profile pointer's point.
     /// Body admission still requires the owning element's measured category.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_collapsed_ruled_profile: bool,
+    /// An exact-only Hermite owner was decoded under the experimental opt-in.
+    /// The attach layer must still compare the resulting body with the element
+    /// record body's bounds before replacing it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_exact_hermite_recovery: bool,
     pub primitives: Vec<Primitive>,
     pub diagnostics: Vec<String>,
     pub unbounded_faces: usize,
@@ -4082,6 +4148,258 @@ pub struct GraphicsMeshes {
     pub excluded_non_surface_branches: usize,
     #[serde(default)]
     pub profile_observations: Vec<String>,
+}
+
+/// Whether these primitives make finite, consistently wound edge-manifold
+/// components, possibly with boundary, once points within the Saved-mesh weld
+/// scale are identified.
+///
+/// Exact Hermite trims have no measured perimeter repair to qualify them. A
+/// successful face tessellation alone is therefore not enough to admit their
+/// owner: this check is the independent body-level invariant that keeps the
+/// experimental route fail-closed. Display face sets may be open (as are the
+/// ODA reference bodies measured for this route), so every boundary vertex
+/// must balance incoming and outgoing edges. Every edge-connected component
+/// must have positive area; a component without boundary must also have
+/// nonzero signed volume and cannot borrow it from another component. Triangles
+/// that collapse or become collinear at the weld scale are removed from the
+/// emitted exact-only mesh before the invariant is evaluated.
+fn welded_edge_manifold_with_boundary<'a>(
+    primitives: impl Iterator<Item = &'a mut Primitive>,
+) -> bool {
+    const WELD_FEET: f64 = 1e-6;
+
+    let mut primitives = primitives.collect::<Vec<_>>();
+    if primitives.is_empty() {
+        return false;
+    }
+    let mut vertex_count = 0usize;
+    let mut welded = BTreeMap::<[i64; 3], usize>::new();
+    let mut welded_points = Vec::<[f64; 3]>::new();
+    let mut ids = Vec::with_capacity(primitives.len());
+    for primitive in &primitives {
+        let mut primitive_ids = Vec::with_capacity(primitive.vertices.len());
+        for &point in &primitive.vertices {
+            if !point.iter().all(|coordinate| coordinate.is_finite()) {
+                return false;
+            }
+            let mut key = [0; 3];
+            for axis in 0..3 {
+                let rounded = (point[axis] / WELD_FEET).round();
+                if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
+                    return false;
+                }
+                key[axis] = rounded as i64;
+            }
+            let id = if let Some(&id) = welded.get(&key) {
+                id
+            } else {
+                let id = welded.len();
+                welded.insert(key, id);
+                welded_points.push(key.map(|coordinate| coordinate as f64 * WELD_FEET));
+                id
+            };
+            primitive_ids.push(id);
+            let Some(next_count) = vertex_count.checked_add(1) else {
+                return false;
+            };
+            vertex_count = next_count;
+        }
+        ids.push(primitive_ids);
+    }
+    if vertex_count == 0 {
+        return false;
+    }
+
+    // Apply the same nondegenerate mesh the gate reasons about to the output.
+    // Keeping a collapsed triangle while merely ignoring it here would make
+    // the admission invariant describe a different body than the writer sees.
+    for (primitive, ids) in primitives.iter_mut().zip(&mut ids) {
+        let mut valid = true;
+        {
+            let primitive_ids = &*ids;
+            primitive.triangles.retain(|&[a, b, c]| {
+                let (a, b, c) = (a as usize, b as usize, c as usize);
+                let (Some(&ia), Some(&ib), Some(&ic)) = (
+                    primitive_ids.get(a),
+                    primitive_ids.get(b),
+                    primitive_ids.get(c),
+                ) else {
+                    valid = false;
+                    return false;
+                };
+                if ia == ib || ib == ic || ic == ia {
+                    return false;
+                }
+                let (pa, pb, pc) = (welded_points[ia], welded_points[ib], welded_points[ic]);
+                let ab = std::array::from_fn::<_, 3, _>(|axis| pb[axis] - pa[axis]);
+                let ac = std::array::from_fn::<_, 3, _>(|axis| pc[axis] - pa[axis]);
+                let normal = [
+                    ab[1] * ac[2] - ab[2] * ac[1],
+                    ab[2] * ac[0] - ab[0] * ac[2],
+                    ab[0] * ac[1] - ab[1] * ac[0],
+                ];
+                let area_four = normal.iter().map(|value| value * value).sum::<f64>();
+                if !area_four.is_finite() {
+                    valid = false;
+                    return false;
+                }
+                area_four > 0.
+            });
+        }
+        if !valid {
+            return false;
+        }
+        let used = primitive
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.iter().map(|index| *index as usize))
+            .collect::<BTreeSet<_>>();
+        let mut compact_ids = Vec::with_capacity(used.len());
+        for &old in &used {
+            let Some(&id) = ids.get(old) else {
+                return false;
+            };
+            compact_ids.push(id);
+        }
+        if !compact_referenced_vertices(primitive) {
+            return false;
+        }
+        *ids = compact_ids;
+    }
+
+    let mut edges = BTreeMap::<(usize, usize), usize>::new();
+    let mut triangles = Vec::<([[f64; 3]; 3], f64)>::new();
+    for (primitive, ids) in primitives.iter().zip(&ids) {
+        for &[a, b, c] in &primitive.triangles {
+            let (a, b, c) = (a as usize, b as usize, c as usize);
+            let (Some(&ia), Some(&ib), Some(&ic)) = (ids.get(a), ids.get(b), ids.get(c)) else {
+                return false;
+            };
+            if ia == ib || ib == ic || ic == ia {
+                return false;
+            }
+            let (pa, pb, pc) = (welded_points[ia], welded_points[ib], welded_points[ic]);
+            let ab = std::array::from_fn::<_, 3, _>(|axis| pb[axis] - pa[axis]);
+            let ac = std::array::from_fn::<_, 3, _>(|axis| pc[axis] - pa[axis]);
+            let normal = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let area_four = normal.iter().map(|value| value * value).sum::<f64>();
+            if !area_four.is_finite() || area_four <= 0. {
+                return false;
+            }
+            let area = 0.5 * area_four.sqrt();
+            let triangle = triangles.len();
+            for edge in [(ia, ib), (ib, ic), (ic, ia)] {
+                if edges.insert(edge, triangle).is_some() {
+                    return false;
+                }
+            }
+            triangles.push(([pa, pb, pc], area));
+        }
+    }
+    if triangles.is_empty() {
+        return false;
+    }
+
+    fn root(parent: &mut [usize], mut at: usize) -> usize {
+        while parent[at] != at {
+            parent[at] = parent[parent[at]];
+            at = parent[at];
+        }
+        at
+    }
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (root(parent, a), root(parent, b));
+        if a != b {
+            parent[b] = a;
+        }
+    }
+
+    // Join triangles through their paired edges. An unpaired edge is a
+    // boundary edge; each component's directed boundary network must balance
+    // at every welded vertex. This is an edge-manifold check, not a vertex-link
+    // manifold claim: the measured reference surfaces include 2-in/2-out and
+    // 3-in/3-out welded boundary vertices.
+    let mut parent = (0..triangles.len()).collect::<Vec<_>>();
+    for (&(from, to), &triangle) in &edges {
+        if let Some(&other) = edges.get(&(to, from)) {
+            join(&mut parent, triangle, other);
+        }
+    }
+    let roots = (0..triangles.len())
+        .map(|triangle| root(&mut parent, triangle))
+        .collect::<Vec<_>>();
+    let mut boundary_degrees = BTreeMap::<(usize, usize), (usize, usize)>::new();
+    let mut boundary_components = BTreeSet::new();
+    for (&(from, to), &triangle) in &edges {
+        if edges.contains_key(&(to, from)) {
+            continue;
+        }
+        let component = roots[triangle];
+        boundary_components.insert(component);
+        let outgoing = &mut boundary_degrees.entry((component, from)).or_default().1;
+        let Some(next) = outgoing.checked_add(1) else {
+            return false;
+        };
+        *outgoing = next;
+        let incoming = &mut boundary_degrees.entry((component, to)).or_default().0;
+        let Some(next) = incoming.checked_add(1) else {
+            return false;
+        };
+        *incoming = next;
+    }
+    if boundary_degrees
+        .values()
+        .any(|(incoming, outgoing)| incoming != outgoing)
+    {
+        return false;
+    }
+    let mut centres = BTreeMap::<usize, ([f64; 3], usize)>::new();
+    let mut areas = BTreeMap::<usize, f64>::new();
+    for (&component, (triangle, area)) in roots.iter().zip(&triangles) {
+        let total = areas.entry(component).or_default();
+        *total += area;
+        if !total.is_finite() {
+            return false;
+        }
+        let (sum, count) = centres.entry(component).or_default();
+        for point in triangle {
+            for axis in 0..3 {
+                sum[axis] += point[axis];
+                if !sum[axis].is_finite() {
+                    return false;
+                }
+            }
+            let Some(next) = count.checked_add(1) else {
+                return false;
+            };
+            *count = next;
+        }
+    }
+    if areas.len() != centres.len() || areas.values().any(|area| !area.is_finite() || *area <= 0.) {
+        return false;
+    }
+    let mut volumes_six = BTreeMap::<usize, f64>::new();
+    for (&component, ([a, b, c], _)) in roots.iter().zip(&triangles) {
+        let (sum, count) = centres[&component];
+        let centre = sum.map(|coordinate| coordinate / count as f64);
+        let at =
+            |point: [f64; 3]| std::array::from_fn::<_, 3, _>(|axis| point[axis] - centre[axis]);
+        let (a, b, c) = (at(*a), at(*b), at(*c));
+        *volumes_six.entry(component).or_default() += a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    }
+    centres.keys().all(|component| {
+        boundary_components.contains(component)
+            || volumes_six
+                .get(component)
+                .is_some_and(|volume| volume.is_finite() && volume.abs() > 0.)
+    })
 }
 /// Decode selected saved graphics. Positions and normals are in the owning
 /// document frame; length units remain Revit internal feet.
@@ -4208,8 +4526,9 @@ fn graphics_impl<'a>(
     // for each unbounded face cost faces × objects (#1833).
     let mut empty_trims = BTreeMap::new();
     let recover_hermite = hermite_recovery_enabled();
+    let recover_exact_hermite = recover_hermite && exact_hermite_recovery_enabled();
     // Evidence from one resolved owner cannot qualify another owner's Hermite faces.
-    let mut hermite_perimeters = BTreeMap::<Option<u64>, bool>::new();
+    let mut hermite_exact_only = BTreeMap::<Option<u64>, bool>::new();
     for selected in selection.selected {
         let g = match selected.source_owner_id {
             None => g,
@@ -4228,7 +4547,7 @@ fn graphics_impl<'a>(
         let oi = selected.object_index;
         let obj = &g.objects[oi];
         let mut decoded = Vec::new();
-        let mut hermite_perimeter = None;
+        let mut hermite_exact_only_in_object = None;
         let result = (|| -> Result<()> {
             if obj.class_name == "Geometry" {
                 for ptr in obj.fields["m_pFaces"]
@@ -4240,7 +4559,7 @@ fn graphics_impl<'a>(
                         g,
                         index,
                         fi,
-                        recover_hermite.then_some(&mut hermite_perimeter),
+                        recover_hermite.then_some(&mut hermite_exact_only_in_object),
                     )? {
                         Some(m) => {
                             let face = &g.objects[fi];
@@ -4409,19 +4728,43 @@ fn graphics_impl<'a>(
         })();
         match result {
             Ok(()) => {
-                if let Some(repaired) = hermite_perimeter {
-                    *hermite_perimeters
+                if let Some(exact_only) = hermite_exact_only_in_object {
+                    *hermite_exact_only
                         .entry(selected.source_owner_id)
-                        .or_default() |= repaired;
+                        .or_default() |= exact_only;
                 }
                 out.primitives.extend(decoded);
             }
             Err(e) => out.diagnostics.push(format!("object {oi}: {e:#}")),
         }
     }
-    if hermite_perimeters.values().any(|repaired| !repaired) {
-        out.diagnostics
-            .push("Hermite surface outside the coordinated repair scope".into());
+    let exact_only_owners = hermite_exact_only
+        .iter()
+        .filter_map(|(owner, exact_only)| exact_only.then_some(*owner))
+        .collect::<BTreeSet<_>>();
+    if !exact_only_owners.is_empty() {
+        if !recover_exact_hermite {
+            out.diagnostics
+                .push("Hermite surface outside the coordinated repair scope".into());
+        }
+    }
+    if recover_exact_hermite && !exact_only_owners.is_empty() {
+        // Admission covers the whole emitted element, not only its exact-only
+        // owners. This matches the measured body-level invariant and prevents
+        // a companion primitive from contributing unchecked topology or dead
+        // vertices to downstream accessor bounds.
+        let accepted = welded_edge_manifold_with_boundary(out.primitives.iter_mut());
+        if accepted && out.unbounded_faces == 0 {
+            out.has_exact_hermite_recovery = true;
+        } else if accepted {
+            out.diagnostics
+                .push("exact Hermite result includes an unbounded face".into());
+        } else {
+            out.diagnostics.push(
+                "exact Hermite result is not a finite consistently wound edge-manifold with boundary"
+                    .into(),
+            );
+        }
     }
     out
 }

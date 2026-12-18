@@ -123,6 +123,14 @@ pub struct NodeExtras {
         skip_serializing_if = "Option::is_none"
     )]
     pub body_source: Option<String>,
+    /// The explicitly qualified recovery policy used for a body whose normal
+    /// saved-mesh route would have refused it, when the export records one.
+    #[serde(
+        default,
+        rename = "bodyRecovery",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body_recovery: Option<String>,
     /// Why a candidate kept its fallback body instead of Saved graphics.
     /// This is diagnostics data, not a licence for a viewer to draw a partial
     /// mesh: the exporter remains fail-closed.
@@ -155,6 +163,7 @@ fn node_extras(
         ifc_type: ifc_type.into(),
         element_id: element_id.map(str::to_owned),
         body_source: text("BodySource"),
+        body_recovery: text("ExactHermiteRecovery"),
         saved_mesh_refusal: text("SavedMeshRefusal"),
     }
 }
@@ -451,6 +460,10 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
         Default::default();
     // Layer colours (RE-53), one material per colour and alpha.
     let mut layer_materials: std::collections::BTreeMap<(u32, u32), usize> = Default::default();
+    // A material can serve a closed body, a face set whose winding is unknown,
+    // and a mixed body with explicit opposite windings. Cache the required
+    // single- or two-sided variant without mutating the shared original.
+    let mut sided_materials: std::collections::BTreeMap<(usize, bool), usize> = Default::default();
     // A family instance whose type draws in one material (RE-82) takes that
     // material's colour, when the colour was read (RE-53). One drawn in
     // several keeps its category's: a single body cannot show which part is
@@ -703,6 +716,14 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                                 doc.materials.len() - 1
                             }),
                     };
+                    let material = material_for_sides(
+                        &mut doc,
+                        &mut sided_materials,
+                        Some(material),
+                        mesh.double_sided,
+                        mesh.materialized_two_sided,
+                    )
+                    .expect("a layer material was just inserted");
                     let mut attributes = std::collections::BTreeMap::new();
                     attributes.insert("POSITION".into(), position);
                     let mesh_idx = doc.meshes.len();
@@ -729,7 +750,8 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
             }
         }
         // (accessor pair, matrix, the body's runs of triangles by alpha: empty
-        // for one material over the whole body)
+        // for one material over the whole body, whether its material is
+        // two-sided)
         let drawn: Option<Drawn> = match body {
             Some(Body::Extrusion(ex))
                 if ex.profile_override.is_none()
@@ -765,6 +787,8 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                         1.0,
                     ],
                     Vec::new(),
+                    false,
+                    false,
                 ))
             }
             Some(body) => body_mesh(body).and_then(|mut mesh| {
@@ -776,16 +800,22 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                     .map(|runs| order_by_material(&mut mesh, runs))
                     .unwrap_or_default();
                 let accessors = push_mesh(&mut doc, &mut bin, &mesh)?;
-                Some((accessors, body_matrix, runs))
+                Some((
+                    accessors,
+                    body_matrix,
+                    runs,
+                    mesh.double_sided,
+                    mesh.materialized_two_sided,
+                ))
             }),
             None => None,
         };
         // The one place every element's transform reaches the file: a matrix
         // that is not finite is drawn as no geometry, as `push_mesh` refuses
         // positions that are not, whatever upstream made it (#1845).
-        let drawn = drawn.filter(|(_, matrix, _)| matrix.iter().all(|v| v.is_finite()));
+        let drawn = drawn.filter(|(_, matrix, _, _, _)| matrix.iter().all(|v| v.is_finite()));
         let (mesh, matrix) = match drawn {
-            Some(((position, indices), matrix, runs)) => {
+            Some(((position, indices), matrix, runs, double_sided, materialized_two_sided)) => {
                 // An index past the model's materials names none, as the STEP
                 // writer drops it: in glTF it would point past `materials[]`
                 // and make the whole file invalid.
@@ -819,6 +849,13 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                             })
                         }
                     };
+                let material = material_for_sides(
+                    &mut doc,
+                    &mut sided_materials,
+                    material,
+                    double_sided,
+                    materialized_two_sided,
+                );
                 let mut attributes = std::collections::BTreeMap::new();
                 attributes.insert("POSITION".into(), position);
                 let primitives = if runs.is_empty() {
@@ -867,6 +904,13 @@ pub fn build_gltf(model: &IfcModel) -> (GltfDocument, Vec<u8>) {
                                 ),
                                 _ => material,
                             };
+                            let material = material_for_sides(
+                                &mut doc,
+                                &mut sided_materials,
+                                material,
+                                double_sided,
+                                materialized_two_sided,
+                            );
                             Primitive {
                                 attributes: attributes.clone(),
                                 indices: Some(accessor_index),
@@ -1036,9 +1080,53 @@ fn opaque_category_material(ifc_type: &str) -> Material {
     )
 }
 
-/// An element's drawn body: its (POSITION, indices) accessors, its matrix, and
-/// its runs of triangles by alpha, empty for one material over the whole body.
-type Drawn = ((usize, usize), [f32; 16], Vec<MaterialRun>);
+/// A mesh whose winding is not known uses glTF's material-level two-sided
+/// rendering instead of storing a second, reverse-wound copy of every
+/// triangle. A mixed compound already has explicit opposite windings and must
+/// be single-sided, even when its shared source material is transparent and
+/// therefore normally two-sided. The required material clone is cached in
+/// either direction without mutating the shared original.
+fn material_for_sides(
+    doc: &mut GltfDocument,
+    variants: &mut std::collections::BTreeMap<(usize, bool), usize>,
+    material: Option<usize>,
+    double_sided: bool,
+    materialized_two_sided: bool,
+) -> Option<usize> {
+    let index = material?;
+    let required = if double_sided {
+        Some(true)
+    } else if materialized_two_sided {
+        Some(false)
+    } else {
+        None
+    };
+    let Some(required) = required else {
+        return Some(index);
+    };
+    if doc
+        .materials
+        .get(index)
+        .is_some_and(|material| material.double_sided == required)
+    {
+        return Some(index);
+    }
+    if let Some(&variant) = variants.get(&(index, required)) {
+        return Some(variant);
+    }
+    let mut variant = doc.materials.get(index)?.clone();
+    variant.double_sided = required;
+    let variant_index = doc.materials.len();
+    doc.materials.push(variant);
+    variants.insert((index, required), variant_index);
+    Some(variant_index)
+}
+
+/// An element's drawn body: its (POSITION, indices) accessors, its matrix, its
+/// runs of triangles by alpha (empty for one material over the whole body),
+/// whether those materials must draw both sides, and whether opposite windings
+/// already materialised in the indices require a single-sided material.
+type Drawn = ((usize, usize), [f32; 16], Vec<MaterialRun>, bool, bool);
 
 /// A span of a body's triangles drawn in one material (#2112): `material` is
 /// the model material its parts' render style names, `None` for the element's
@@ -1057,35 +1145,22 @@ struct MaterialRun {
 /// name one material only.
 fn order_by_material(mesh: &mut body_geometry::Mesh, runs: &[super::PartRun]) -> Vec<MaterialRun> {
     let total: usize = runs.iter().map(|run| run.triangles).sum();
-    // A face set is drawn two-sided: its triangles, then each again wound the
-    // other way, in the same order (`body_geometry::solid_mesh`).
-    let copies = if total == 0 {
-        0
-    } else if mesh.triangles.len() == total {
-        1
-    } else if mesh.triangles.len() == 2 * total {
-        2
-    } else {
-        0
-    };
-    if copies == 0 {
+    if total == 0 || mesh.triangles.len() != total {
         return Vec::new();
     }
     let mut groups: std::collections::BTreeMap<Option<usize>, Vec<[u32; 3]>> = Default::default();
-    for copy in 0..copies {
-        let mut at = copy * total;
-        for run in runs {
-            groups
-                .entry(run.material_index)
-                .or_default()
-                .extend_from_slice(&mesh.triangles[at..at + run.triangles]);
-            at += run.triangles;
-        }
+    let mut at = 0;
+    for run in runs {
+        groups
+            .entry(run.material_index)
+            .or_default()
+            .extend_from_slice(&mesh.triangles[at..at + run.triangles]);
+        at += run.triangles;
     }
     if groups.len() < 2 {
         return Vec::new();
     }
-    let mut triangles = Vec::with_capacity(total * copies);
+    let mut triangles = Vec::with_capacity(total);
     let mut spans = Vec::with_capacity(groups.len());
     for (material, group) in groups {
         spans.push(MaterialRun {
@@ -1311,8 +1386,12 @@ fn pad_to_4(buf: &mut Vec<u8>) {
 // swallowed. Each is a case below; no file or other I/O is involved.
 #[cfg(test)]
 mod tests {
-    use super::{GltfDocument, node_extras, write_glb, write_glb_to};
-    use crate::ifc::entities::{Property, PropertySet, PropertyValue};
+    use super::{GltfDocument, build_gltf, node_extras, write_glb, write_glb_to};
+    use crate::ifc::body_geometry::solid_mesh;
+    use crate::ifc::entities::{
+        BrepTriangle, Extrusion, IfcEntity, Property, PropertySet, PropertyValue, SolidShape,
+    };
+    use crate::ifc::{ElementLayers, IfcModel, LayerBand, MaterialInfo, PartRun};
     use std::io::{self, Write};
 
     /// A document whose JSON text is `extra` bytes longer than the empty one.
@@ -1336,8 +1415,32 @@ mod tests {
         u32::from_le_bytes(bytes.try_into().expect("four bytes")) as usize
     }
 
-    #[test]
-    fn node_extras_carry_body_provenance_and_saved_mesh_refusal() {
+    fn body_element(
+        element_id: &str,
+        ifc_type: &str,
+        solid_shape: SolidShape,
+        material_index: Option<usize>,
+    ) -> IfcEntity {
+        IfcEntity::BuildingElement {
+            ifc_type: ifc_type.into(),
+            name: format!("Two-sided test {element_id}"),
+            type_guid: Some(element_id.into()),
+            predefined_type: None,
+            storey_index: None,
+            material_index,
+            property_set: None,
+            location_feet: Some([0.; 3]),
+            rotation_radians: None,
+            extrusion: None,
+            host_element_index: None,
+            material_layer_set_index: None,
+            material_profile_set_index: None,
+            solid_shape: Some(solid_shape),
+            representation_map_index: None,
+        }
+    }
+
+    fn assert_node_extras_carry_body_provenance_and_saved_mesh_refusal() {
         let set = PropertySet {
             name: "RvtElementRecord".into(),
             properties: vec![
@@ -1348,6 +1451,12 @@ mod tests {
                 Property {
                     name: "SavedMeshRefusal".into(),
                     value: PropertyValue::Text("partial: unsupported surface HermiteSurf".into()),
+                },
+                Property {
+                    name: "ExactHermiteRecovery".into(),
+                    value: PropertyValue::Text(
+                        crate::ifc::saved_meshes::EXACT_HERMITE_RECOVERY_POLICY.into(),
+                    ),
                 },
             ],
         };
@@ -1364,17 +1473,271 @@ mod tests {
             extras.saved_mesh_refusal.as_deref(),
             Some("partial: unsupported surface HermiteSurf")
         );
+        assert_eq!(
+            extras.body_recovery.as_deref(),
+            Some(crate::ifc::saved_meshes::EXACT_HERMITE_RECOVERY_POLICY)
+        );
         let json = serde_json::to_value(extras).expect("serialize extras");
         assert_eq!(json["elementId"], "19800476");
         assert_eq!(json["bodySource"], "partition_element_record_bbox");
+        assert_eq!(
+            json["bodyRecovery"],
+            crate::ifc::saved_meshes::EXACT_HERMITE_RECOVERY_POLICY
+        );
         assert_eq!(
             json["savedMeshRefusal"],
             "partial: unsupported surface HermiteSurf"
         );
     }
 
+    fn assert_two_sided_face_set_uses_one_triangle_and_a_material_flag() {
+        let shape = SolidShape::TriangulatedFaceSet {
+            vertices_feet: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            triangles: vec![BrepTriangle(0, 1, 2)],
+        };
+        let mesh = solid_mesh(&shape).expect("one face is a display mesh");
+        assert!(mesh.double_sided);
+        assert_eq!(mesh.triangles, [[0, 1, 2]]);
+
+        let closed = SolidShape::ExtrudedArea(Extrusion {
+            width_feet: 1.,
+            depth_feet: 1.,
+            height_feet: 1.,
+            profile_override: None,
+        });
+        let closed_triangles = solid_mesh(&closed).expect("box mesh").triangles.len();
+        for (face_first, items) in [
+            (false, vec![closed.clone(), shape.clone()]),
+            (true, vec![shape.clone(), closed.clone()]),
+        ] {
+            let mixed = solid_mesh(&SolidShape::Compound(items)).expect("mixed compound mesh");
+            assert!(
+                !mixed.double_sided,
+                "the closed component must remain single-sided"
+            );
+            assert_eq!(mixed.triangles.len(), closed_triangles + 2);
+            let pair = if face_first {
+                &mixed.triangles[..2]
+            } else {
+                &mixed.triangles[mixed.triangles.len() - 2..]
+            };
+            assert!(
+                pair[0].iter().all(|index| !pair[1].contains(index)),
+                "opposite windings need disjoint vertices so their generated normals cannot cancel"
+            );
+            assert_eq!(
+                pair[1].map(|index| mixed.vertices[index as usize]),
+                [
+                    mixed.vertices[pair[0][0] as usize],
+                    mixed.vertices[pair[0][2] as usize],
+                    mixed.vertices[pair[0][1] as usize],
+                ]
+            );
+        }
+        let all_two_sided = solid_mesh(&SolidShape::Compound(vec![shape.clone(), shape.clone()]))
+            .expect("two face sets");
+        assert!(all_two_sided.double_sided);
+        assert_eq!(all_two_sided.triangles.len(), 2);
+
+        let mut model = IfcModel::default();
+        model.materials.push(MaterialInfo {
+            name: "Glass mixed material".into(),
+            color_packed: Some(0x0000_ffff),
+            transparency: Some(0.5),
+        });
+        model
+            .entities
+            .push(body_element("19784501", "IFCROOF", shape.clone(), None));
+        model.entities.push(body_element(
+            "19784502",
+            "IFCWINDOW",
+            SolidShape::Compound(vec![closed, shape]),
+            Some(0),
+        ));
+        let (doc, _) = build_gltf(&model);
+        let node = doc
+            .nodes
+            .iter()
+            .find(|node| {
+                node.extras
+                    .as_ref()
+                    .and_then(|extras| extras.element_id.as_deref())
+                    == Some("19784501")
+            })
+            .expect("element node");
+        let primitive = &doc.meshes[node.mesh.expect("element mesh")].primitives[0];
+        assert_eq!(
+            doc.accessors[primitive.indices.expect("triangle indices")].count,
+            3,
+            "the GLB stores one triangle, not a reverse-wound copy"
+        );
+        assert!(
+            doc.materials[primitive.material.expect("category material")].double_sided,
+            "the material carries the two-sided rendering rule"
+        );
+        let mixed_node = doc
+            .nodes
+            .iter()
+            .find(|node| {
+                node.extras
+                    .as_ref()
+                    .and_then(|extras| extras.element_id.as_deref())
+                    == Some("19784502")
+            })
+            .expect("mixed element node");
+        let mixed_primitive =
+            &doc.meshes[mixed_node.mesh.expect("mixed element mesh")].primitives[0];
+        assert!(
+            doc.materials[0].double_sided,
+            "the shared transparent source material stays unchanged"
+        );
+        let mixed_material = mixed_primitive.material.expect("mixed material");
+        assert_ne!(mixed_material, 0, "the mixed body needs a material variant");
+        assert!(
+            !doc.materials[mixed_material].double_sided,
+            "explicit opposite windings must not be drawn twice"
+        );
+    }
+
+    fn assert_two_sided_material_variants_cover_runs_and_layers() {
+        let face_set = |triangles| SolidShape::TriangulatedFaceSet {
+            vertices_feet: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]],
+            triangles,
+        };
+        let mut model = IfcModel::default();
+        model.materials = vec![
+            MaterialInfo {
+                name: "Opaque polymer".into(),
+                color_packed: Some(0x0000_00ff),
+                transparency: Some(0.),
+            },
+            MaterialInfo {
+                name: "Clear polymer".into(),
+                color_packed: Some(0x00ff_0000),
+                transparency: Some(0.5),
+            },
+        ];
+        model.entities.push(body_element(
+            "2001",
+            "IFCWINDOW",
+            face_set(vec![BrepTriangle(0, 1, 2), BrepTriangle(1, 3, 2)]),
+            None,
+        ));
+        model.part_materials.insert(
+            0,
+            vec![
+                PartRun {
+                    triangles: 1,
+                    material_index: Some(0),
+                },
+                PartRun {
+                    triangles: 1,
+                    material_index: Some(1),
+                },
+            ],
+        );
+        model.entities.push(body_element(
+            "2002",
+            "IFCFURNITURE",
+            SolidShape::ExtrudedArea(Extrusion {
+                width_feet: 1.,
+                depth_feet: 1.,
+                height_feet: 1.,
+                profile_override: None,
+            }),
+            Some(0),
+        ));
+        model.entities.push(body_element(
+            "2003",
+            "IFCROOF",
+            face_set(vec![BrepTriangle(0, 1, 2)]),
+            None,
+        ));
+        model.element_layers.insert(
+            2003,
+            ElementLayers {
+                exterior_normal: [1., 0.],
+                layers: vec![LayerBand {
+                    width_feet: 1.,
+                    color_packed: Some(0x0000_00ff),
+                    name: Some("Red layer".into()),
+                    transparency: 0.,
+                }],
+                stacked: false,
+                system_family: None,
+            },
+        );
+
+        let (doc, _) = build_gltf(&model);
+        let primitives = |element_id: &str| {
+            doc.nodes
+                .iter()
+                .filter(|node| {
+                    node.extras
+                        .as_ref()
+                        .and_then(|extras| extras.element_id.as_deref())
+                        == Some(element_id)
+                })
+                .flat_map(|node| {
+                    doc.meshes[node.mesh.expect("drawable element")]
+                        .primitives
+                        .iter()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let part_primitives = primitives("2001");
+        assert_eq!(part_primitives.len(), 2);
+        let mut spans = part_primitives
+            .iter()
+            .map(|primitive| {
+                let accessor = &doc.accessors[primitive.indices.expect("part indices")];
+                (accessor.byte_offset, accessor.count)
+            })
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        assert_eq!(spans, [(0, 3), (12, 3)]);
+        assert!(part_primitives.iter().all(|primitive| {
+            doc.materials[primitive.material.expect("part material")].double_sided
+        }));
+        assert!(!doc.materials[0].double_sided);
+        assert!(!doc.materials[1].double_sided);
+
+        let single_primitives = primitives("2002");
+        let [single] = single_primitives.as_slice() else {
+            panic!("single-sided control primitive");
+        };
+        assert_eq!(single.material, Some(0));
+        assert!(!doc.materials[0].double_sided);
+
+        let layer_primitives = primitives("2003");
+        let [layer] = layer_primitives.as_slice() else {
+            panic!("one-layer face-set primitive");
+        };
+        assert_eq!(
+            doc.accessors[layer.indices.expect("layer indices")].count,
+            3
+        );
+        assert!(doc.materials[layer.material.expect("layer material")].double_sided);
+        let layer_materials = doc
+            .materials
+            .iter()
+            .filter(|material| material.name.as_deref() == Some("Layer ff0000"))
+            .collect::<Vec<_>>();
+        assert_eq!(layer_materials.len(), 2);
+        assert!(
+            layer_materials
+                .iter()
+                .any(|material| !material.double_sided)
+        );
+        assert!(layer_materials.iter().any(|material| material.double_sided));
+    }
+
     #[test]
     fn the_streaming_writer_writes_the_bytes_write_glb_writes_at_every_remainder() {
+        assert_node_extras_carry_body_provenance_and_saved_mesh_refusal();
+        assert_two_sided_face_set_uses_one_triangle_and_a_material_flag();
+        assert_two_sided_material_variants_cover_runs_and_layers();
         for extra in 0..4 {
             for bin_len in 0..9 {
                 let doc = document(extra);

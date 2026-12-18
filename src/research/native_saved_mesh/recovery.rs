@@ -9,6 +9,9 @@ pub enum SavedMeshRecovery {
     Standard,
     /// Try the experimental trim and shared-edge recovery on eligible faces.
     SharedBoundary,
+    /// Use [`Self::SharedBoundary`] and admit exact-only Hermite display
+    /// surfaces that pass their topology and record-body bounds gates.
+    ExactHermite,
     /// Use [`Self::SharedBoundary`] and plan matching oblique plane–cylinder
     /// edges when the saved samples agree.
     SharedBoundaryWithAgreeingStrip,
@@ -24,8 +27,21 @@ pub(crate) fn switch_enabled(read_environment: impl FnOnce() -> bool) -> bool {
     if let Some(recovery) = RECOVERY.get() {
         return matches!(
             recovery,
-            SavedMeshRecovery::SharedBoundary | SavedMeshRecovery::SharedBoundaryWithAgreeingStrip
+            SavedMeshRecovery::SharedBoundary
+                | SavedMeshRecovery::ExactHermite
+                | SavedMeshRecovery::SharedBoundaryWithAgreeingStrip
         );
+    }
+    read_environment()
+}
+
+/// Whether the exact-only Hermite policy is in scope. An explicit attachment
+/// request always overrides the process environment: Standard and the two
+/// shared-boundary policies must not be broadened by an ambient exact switch.
+pub(crate) fn exact_hermite_enabled(read_environment: impl FnOnce() -> bool) -> bool {
+    #[cfg(feature = "unstable-research")]
+    if let Some(recovery) = RECOVERY.get() {
+        return recovery == SavedMeshRecovery::ExactHermite;
     }
     read_environment()
 }

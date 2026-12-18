@@ -10,8 +10,16 @@ const ELEMENT_ID: u32 = 42;
 // Minimal Revit 2023 record framing for a generated Hermite unit square.
 // There is one channel-103 owner, one face, and a 5e-7-foot perimeter gap.
 pub(super) fn synthetic_file() -> Vec<u8> {
+    synthetic_file_with_gap(5e-7)
+}
+
+pub(super) fn synthetic_exact_file() -> Vec<u8> {
+    synthetic_file_with_gap(0.)
+}
+
+fn synthetic_file_with_gap(gap: f64) -> Vec<u8> {
     let schema = saved_schema();
-    let body = saved_graph(&schema);
+    let body = saved_graph(&schema, gap);
     let mut record = words([ELEMENT_ID, 0, body.len() as u32]);
     record.extend(&body);
     record.extend(words([body.len() as u32]));
@@ -79,6 +87,29 @@ pub(super) fn synthetic_file() -> Vec<u8> {
     }
     file.flush().expect("flush fixture CFB");
     file.into_inner().into_inner()
+}
+
+/// A record-box extrusion whose world X/Y bounds exactly match the generated
+/// Hermite unit square. `height_feet` controls the only AABB delta (its top
+/// versus the open surface at Z=0); `None` exercises missing record geometry.
+pub(super) fn exact_boxed_model(height_feet: Option<f64>) -> IfcModel {
+    let mut model = boxed_model();
+    let IfcEntity::BuildingElement {
+        location_feet,
+        extrusion,
+        ..
+    } = &mut model.entities[0]
+    else {
+        unreachable!()
+    };
+    *location_feet = Some([0.5, 0.5, 0.]);
+    *extrusion = height_feet.map(|height_feet| Extrusion {
+        width_feet: 1.,
+        depth_feet: 1.,
+        height_feet,
+        profile_override: None,
+    });
+    model
 }
 
 pub(super) fn boxed_model() -> IfcModel {
@@ -305,7 +336,7 @@ fn saved_schema() -> Schema {
     s
 }
 
-fn saved_graph(schema: &Schema) -> Vec<u8> {
+fn saved_graph(schema: &Schema, gap: f64) -> Vec<u8> {
     fn pointer(bytes: &mut Vec<u8>, schema: &Schema, token: u32, class: &str) {
         bytes.extend(token.to_le_bytes());
         bytes.extend(schema.tag(class).to_le_bytes());
@@ -345,7 +376,7 @@ fn saved_graph(schema: &Schema) -> Vec<u8> {
     for (start, end, next, class) in [
         ([0., 0.], [1., 0.], 5, "Edge"),
         ([1., 0.], [1., 0.5], 6, "Edge"),
-        ([1., 0.5 + 5e-7], [1., 1.], 7, "Edge"),
+        ([1., 0.5 + gap], [1., 1.], 7, "Edge"),
         ([1., 1.], [0., 1.], 8, "Edge"),
         ([0., 1.], [0., 0.], 2, "EdgeLoop"),
     ] {

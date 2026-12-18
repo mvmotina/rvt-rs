@@ -2395,6 +2395,28 @@ body. The ordinary Saved graph limit is one million values per graph.
 The plane–revolution endpoint and subdivision switches are independent of
 recovery and can be combined with it.
 
+Exact-only Hermite surfaces are a second, narrower opt-in. The default and
+shared-boundary modes keep refusing them. A process must set both
+`RVT_2085_HERMITE_RECOVERY` and `RVT_2085_EXACT_HERMITE_RECOVERY`, or an
+`unstable-research` caller must explicitly request
+`SavedMeshRecovery::ExactHermite`. The latter overrides ambient recovery
+switches for that attach request.
+
+An exact-only result is attached only where the Saved graphics are complete
+and bounded, the whole emitted Saved mesh's finite consistently wound
+triangles form an edge-manifold with a balanced directed boundary network per
+connected component, and one `partition_element_record_bbox` body's six
+world-AABB coordinates agree within 10 mm. The boundary test is not a
+vertex-manifold or watertightness claim. Accepted bodies record
+`ExactHermiteRecovery = exact-hermite-edge-boundary-record-aabb-10mm-v1`;
+partial, unbounded, inconsistent or bounds-mismatched bodies stay refused.
+In the measured local set the AABB gate selected exactly 4 of 37
+topology-qualified candidates: three roofs and one building-element proxy.
+All four passed the element-level comparison with non-distributed ODA
+reference exports. The other 33 were refused with a maximum six-coordinate
+AABB delta of at least 0.049 m. That is evidence for the bounded experiment
+only, not general geometry, measurement or clash support.
+
 ## Standalone family revolutions (experimental)
 
 The default exporter reads one visible positive revolution in a standalone

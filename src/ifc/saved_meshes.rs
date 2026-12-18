@@ -56,6 +56,7 @@
 //! one whose mesh starts at its base.
 
 use super::IfcModel;
+use super::body_geometry::{Placement, extrusion_mesh};
 use super::entities::{
     BrepTriangle, IfcEntity, ProfileDef, Property, PropertySet, PropertyValue, SolidShape,
 };
@@ -95,6 +96,19 @@ pub const REDIRECTED_ROOF_PROPERTY: &str = "RedirectedRoof";
 const COLLAPSED_RULED_CATEGORY_REFUSAL: &str =
     "collapsed ruled profile outside the measured duct fittings";
 
+/// The exact-only Hermite route is measured only where its world AABB agrees
+/// with the record-body AABB to 1 cm on every minimum and maximum coordinate.
+const EXACT_HERMITE_BOUNDS_TOLERANCE_FEET: f64 = 0.01 / 0.3048;
+const EXACT_HERMITE_NO_RECORD_BOUNDS: &str =
+    "exact Hermite recovery has no unique finite record-box body for bounds validation";
+const EXACT_HERMITE_BOUNDS_MISMATCH: &str =
+    "exact Hermite recovery differs from the record-box body bounds by more than 0.01 m";
+const EXACT_HERMITE_UNBOUNDED_REFUSAL: &str =
+    "partial: exact Hermite saved graphics contain an unbounded face";
+const EXACT_HERMITE_RECOVERY_PROPERTY: &str = "ExactHermiteRecovery";
+pub(crate) const EXACT_HERMITE_RECOVERY_POLICY: &str =
+    "exact-hermite-edge-boundary-record-aabb-10mm-v1";
+
 /// How far above its base a wall's saved mesh must start, and below its top,
 /// for [`attach_scoped_with_control`] to draw a wall that embeds a curtain
 /// wall from it, feet (#1385, RE-340). On the BIM4LCA office as built and at
@@ -121,8 +135,8 @@ pub struct SavedMeshReport {
     pub candidates: usize,
     /// Of those, elements now drawn from their saved mesh.
     pub replaced: usize,
-    /// Of those, elements keeping their box because part of their saved
-    /// graphics did not decode (RE-224) or is outside the measured category (RE-443).
+    /// Of those, elements keeping their box because their saved graphics did
+    /// not decode whole (RE-224) or failed a measured admission policy (RE-443).
     pub partial: usize,
     /// Triangles written in all.
     pub triangles: usize,
@@ -132,8 +146,8 @@ pub struct SavedMeshReport {
     /// Of those, walls now drawn from their saved mesh, Revit having raised
     /// their base to the top of the curtain wall.
     pub embed_raised: usize,
-    /// Of those, walls keeping their body because part of their saved
-    /// graphics did not decode (RE-224) or is outside the measured category (RE-443).
+    /// Of those, walls keeping their body because their saved graphics did
+    /// not decode whole (RE-224) or failed a measured admission policy (RE-443).
     pub embed_partial: usize,
     /// Why the walls' native records were not read, where they were not: no
     /// wall that embeds a curtain wall is then drawn from its mesh.
@@ -235,6 +249,101 @@ fn is_replaceable_box(ifc_type: &str, properties: &[Property]) -> bool {
     ) && !(profile_resolved && !roof)
 }
 
+type Bounds3 = [[f64; 3]; 2];
+
+fn include_bound(bounds: &mut Option<Bounds3>, point: [f64; 3]) -> bool {
+    if !point.iter().all(|coordinate| coordinate.is_finite()) {
+        return false;
+    }
+    let bounds = bounds.get_or_insert([[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]]);
+    for axis in 0..3 {
+        bounds[0][axis] = bounds[0][axis].min(point[axis]);
+        bounds[1][axis] = bounds[1][axis].max(point[axis]);
+    }
+    true
+}
+
+/// Bounds of the vertices referenced by at least one valid triangle. Saved
+/// primitives are already in the document frame.
+fn saved_primitive_bounds(primitives: &[Primitive]) -> Option<Bounds3> {
+    let mut bounds = None;
+    let mut triangles = 0usize;
+    for primitive in primitives {
+        for triangle in &primitive.triangles {
+            let points = triangle.map(|index| primitive.vertices.get(index as usize).copied());
+            let [Some(a), Some(b), Some(c)] = points else {
+                return None;
+            };
+            if !include_bound(&mut bounds, a)
+                || !include_bound(&mut bounds, b)
+                || !include_bound(&mut bounds, c)
+            {
+                return None;
+            }
+            triangles = triangles.checked_add(1)?;
+        }
+    }
+    if triangles > 0 { bounds } else { None }
+}
+
+/// Bounds of the pre-replacement record-box extrusion, in the same document
+/// frame as [`saved_primitive_bounds`]. A generic analytic or mapped body is
+/// not accepted: only the measured replaceable record-body population is an
+/// authority for this exact-only route.
+fn exact_record_body_bounds(entity: &IfcEntity) -> Option<Bounds3> {
+    let IfcEntity::BuildingElement {
+        property_set: Some(set),
+        location_feet: Some(location),
+        rotation_radians,
+        extrusion: Some(extrusion),
+        solid_shape: None,
+        representation_map_index: None,
+        ..
+    } = entity
+    else {
+        return None;
+    };
+    if !has_text_property(set, "BodySource", RECORD_BBOX_BODY_SOURCE)
+        || !location.iter().all(|coordinate| coordinate.is_finite())
+        || rotation_radians.is_some_and(|rotation| !rotation.is_finite())
+    {
+        return None;
+    }
+    let mesh = extrusion_mesh(extrusion)?;
+    let placement = Placement::new(Some(*location), *rotation_radians);
+    let mut bounds = None;
+    let mut triangles = 0usize;
+    for &[a, b, c] in &mesh.triangles {
+        for index in [a, b, c] {
+            let point = placement.apply(*mesh.vertices.get(index as usize)?);
+            if !include_bound(&mut bounds, point) {
+                return None;
+            }
+        }
+        triangles = triangles.checked_add(1)?;
+    }
+    if triangles > 0 { bounds } else { None }
+}
+
+/// Refusal for an exact-only Hermite mesh whose AABB has no matching measured
+/// record-box AABB. The delta is the maximum absolute difference over all six
+/// minimum/maximum coordinates, in the document frame.
+fn exact_hermite_bounds_refusal(
+    entity: &IfcEntity,
+    primitives: &[Primitive],
+) -> Option<&'static str> {
+    let Some(record) = exact_record_body_bounds(entity) else {
+        return Some(EXACT_HERMITE_NO_RECORD_BOUNDS);
+    };
+    let Some(saved) = saved_primitive_bounds(primitives) else {
+        return Some(EXACT_HERMITE_NO_RECORD_BOUNDS);
+    };
+    let delta = (0..2)
+        .flat_map(|side| (0..3).map(move |axis| (record[side][axis] - saved[side][axis]).abs()))
+        .fold(0.0, f64::max);
+    (delta > EXACT_HERMITE_BOUNDS_TOLERANCE_FEET).then_some(EXACT_HERMITE_BOUNDS_MISMATCH)
+}
+
 /// Say on each box body that no pass offered a saved mesh why none did
 /// (#1645): `why` follows [`SAVED_MESH_NOT_OFFERED_PREFIX`]. Returns how many
 /// elements it said it on.
@@ -272,8 +381,10 @@ fn note_refusal(model: &mut IfcModel, index: usize, reason: String) {
     else {
         return;
     };
-    set.properties
-        .retain(|property| property.name != SAVED_MESH_REFUSAL_PROPERTY);
+    set.properties.retain(|property| {
+        property.name != SAVED_MESH_REFUSAL_PROPERTY
+            && property.name != EXACT_HERMITE_RECOVERY_PROPERTY
+    });
     set.properties.push(Property {
         name: SAVED_MESH_REFUSAL_PROPERTY.into(),
         value: PropertyValue::Text(reason),
@@ -499,9 +610,12 @@ pub fn attach_scoped_with_limits_and_control(
 }
 
 /// Attach Saved meshes with an explicit experimental recovery policy.
-/// Available with `unstable-research`. The policy overrides the five Hermite
-/// trim and shared-edge environment switches and `RVT_AGREEING_STRIP_PLAN`
-/// on the threads doing the meshing. Only
+/// Available with `unstable-research`. The policy overrides the Hermite trim,
+/// exact-Hermite and shared-edge environment switches and
+/// `RVT_AGREEING_STRIP_PLAN` on the threads doing the meshing.
+/// [`SavedMeshRecovery::ExactHermite`] is the only explicit request that can
+/// admit exact-only Hermite bodies; it also enables the shared-boundary base.
+/// Only
 /// [`SavedMeshRecovery::SharedBoundaryWithAgreeingStrip`] enables the strip
 /// planner for an explicit request.
 /// Graph limits, cancellation, progress reporting, and other meshing controls
@@ -778,6 +892,47 @@ fn attach_impl(
         |element| {
             if by_id.contains_key(&element.identity.element_id) {
                 seen.insert(element.identity.element_id);
+            }
+            // Exact-only Hermite display surfaces are admitted only for one
+            // measured record-box body whose world AABB agrees on all six
+            // coordinates. Run this before every mesh consumer: a rejected
+            // exact mesh must not change wall/beam/column/covering quantities
+            // or a raised embed host while its body stays refused.
+            if element.meshes.has_exact_hermite_recovery {
+                let candidate = by_id.get(&element.identity.element_id).map(Vec::as_slice);
+                let refusal = (element.meshes.unbounded_faces != 0)
+                    .then(|| EXACT_HERMITE_UNBOUNDED_REFUSAL.to_string())
+                    .or_else(|| partial_refusal(&element.meshes))
+                    .or_else(|| {
+                        // Raised embed hosts commit through a separate path that
+                        // is outside the measured exact-policy population.
+                        if hosts.contains_key(&element.identity.element_id) {
+                            return Some(EXACT_HERMITE_NO_RECORD_BOUNDS.to_string());
+                        }
+                        match candidate {
+                            Some([index]) => match model.entities.get(*index) {
+                                Some(entity) => {
+                                    exact_hermite_bounds_refusal(entity, &element.meshes.primitives)
+                                }
+                                None => Some(EXACT_HERMITE_NO_RECORD_BOUNDS),
+                            },
+                            _ => Some(EXACT_HERMITE_NO_RECORD_BOUNDS),
+                        }
+                        .map(str::to_string)
+                    });
+                if let Some(reason) = refusal {
+                    let mut rejected = BTreeSet::new();
+                    if let Some(indices) = candidate {
+                        report.partial += indices.len();
+                        rejected.extend(indices.iter().copied());
+                    }
+                    if let Some(&host) = hosts.get(&element.identity.element_id) {
+                        report.embed_partial += 1;
+                        rejected.insert(host);
+                    }
+                    refusals.extend(rejected.into_iter().map(|index| (index, reason.clone())));
+                    return Ok(());
+                }
             }
             let category = u32::try_from(element.identity.element_id)
                 .ok()
@@ -1062,6 +1217,14 @@ fn attach_impl(
             if let Some(width) = plate_width {
                 plate_widths.push((*index, width));
             }
+            // Replacement commits provenance atomically with the new body.
+            // A non-exact replacement clears a stale marker; replaying an
+            // already accepted exact body does not reach this candidate path
+            // and therefore keeps its provenance.
+            set.properties.retain(|property| {
+                property.name != EXACT_HERMITE_RECOVERY_PROPERTY
+                    && property.name != SAVED_MESH_REFUSAL_PROPERTY
+            });
             for property in &mut set.properties {
                 if property.name == "BodySource" {
                     property.value = PropertyValue::Text(SAVED_MESH_BODY_SOURCE.into());
@@ -1070,6 +1233,12 @@ fn attach_impl(
                 } else if property.name == "ProfileResolved" {
                     property.value = PropertyValue::Boolean(false);
                 }
+            }
+            if element.meshes.has_exact_hermite_recovery {
+                set.properties.push(Property {
+                    name: EXACT_HERMITE_RECOVERY_PROPERTY.into(),
+                    value: PropertyValue::Text(EXACT_HERMITE_RECOVERY_POLICY.into()),
+                });
             }
             // What describes a body that is no longer the outline block or the
             // box: where its outline came from and why its shape was not drawn.

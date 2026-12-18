@@ -182,6 +182,9 @@ cargo build --release
 # Production decoded elements / class counts (JSON; mirrors Python element_counts)
 ./target/release/rvt-elements my-project.rvt --counts
 
+# Saved instance and inherited type parameters for selected ElementIds only
+./target/release/rvt-elements my-project.rvt --element-id 123456 --large-model
+
 # Stream-level write path — patch named OLE streams via JSON manifest
 ./target/release/rvt-write --src my-project.rvt --dst patched.rvt --patches patches.json
 
@@ -222,3 +225,46 @@ cargo build --release --examples -p rvt -p rvt-probes
 # --- write path ---
 ./target/release/examples/roundtrip                                # copy 2024 sample, verify all 13 streams identical
 ```
+
+`rvt-elements --element-id` is repeatable. Its versioned JSON object maps
+only the requested ElementIds to their saved instance parameters followed by
+inherited type parameters, without running the full production element
+walker. The ordinary stream and inflate limits still apply; `--large-model`,
+`--max-stream-bytes` and `--max-inflate-bytes` raise them explicitly.
+
+## Experimental exact-Hermite Saved recovery
+
+Exact-only Hermite display surfaces stay refused by default. A command-line
+research run must opt into the shared-boundary base and the exact policy:
+
+```bash
+RVT_2085_HERMITE_RECOVERY=1 \
+RVT_2085_EXACT_HERMITE_RECOVERY=1 \
+./target/release/rvt-gltf my-project.rvt -o exact-trial.glb
+```
+
+With `unstable-research`, a library caller can instead pass
+`SavedMeshRecovery::ExactHermite` to
+`attach_scoped_with_limits_recovery_and_control`; this explicit request
+overrides the ambient recovery switches and implies shared-boundary recovery.
+
+Admission is limited to complete, bounded Saved graphics where the whole
+emitted Saved mesh's finite consistently wound triangles form an edge-manifold
+whose directed boundary network is balanced per connected component, exactly
+one record body has `BodySource = partition_element_record_bbox`, and all six
+world-AABB coordinates agree within 10 mm. Degenerate
+triangles and their unreferenced vertices are removed before the gate. The
+boundary check is deliberately not a vertex-link-manifold or watertightness
+claim. A successful replacement writes the versioned property
+`ExactHermiteRecovery = exact-hermite-edge-boundary-record-aabb-10mm-v1`,
+exposed as `bodyRecovery` in glTF node extras; any partial, unbounded,
+topologically inconsistent or bounds-mismatched body keeps its fallback and
+refusal.
+
+This policy is a corpus-scoped experiment. In the measured local set the AABB
+gate selected exactly 4 of 37 topology-qualified candidates: three roofs and
+one building-element proxy. All four passed the element-level geometry gate
+against non-distributed ODA reference exports; the other 33 were refused with
+a maximum six-coordinate AABB delta of at least 0.049 m. That evidence does
+not prove general shape, measurement, or clash accuracy. Treat the versioned
+provenance as an audit marker, not a support guarantee.

@@ -67,9 +67,10 @@ Three commands cover most of what the command line does:
 rvt-info model.rvt
 rvt-ifc model.rvt -o model.ifc --diagnostics model.diagnostics.json
 rvt-elements model.rvt --counts
+rvt-elements model.rvt --element-id 123456 --large-model
 ```
 
-`rvt-info` reads the file's release, metadata and previews, and with `--site` a project's site (where it is on the earth and how its coordinates sit, RE-505), `rvt-ifc` writes IFC4 and a diagnostics file that says what the export approximated or left out, and `rvt-elements --counts` counts the recovered elements by class as JSON. `rvt-views`, built with `cargo install rvt --features unstable-research`, lists a project's views, sheets and the viewports placed on them as JSON, including each 3D view's camera and a placed viewport's box centre where its crop is active ([`docs/views.md`](docs/views.md)). The same from Python, on a project file:
+`rvt-info` reads the file's release, metadata and previews, and with `--site` a project's site (where it is on the earth and how its coordinates sit, RE-505), `rvt-ifc` writes IFC4 and a diagnostics file that says what the export approximated or left out, and `rvt-elements --counts` counts the recovered elements by class as JSON. Repeating `rvt-elements --element-id ID` reads only those elements' saved instance and type parameters, without running the full production element walker; use `--large-model` for a large project file. `rvt-views`, built with `cargo install rvt --features unstable-research`, lists a project's views, sheets and the viewports placed on them as JSON, including each 3D view's camera and a placed viewport's box centre where its crop is active ([`docs/views.md`](docs/views.md)). The same from Python, on a project file:
 
 ```python
 import rvt
@@ -123,6 +124,25 @@ The full list, with each gap's status and evidence, is in [`docs/evidence.md`](d
   - **Revit 2026 and 2027:** the box, except for pipes as their cylinders (RE-370), ducts along their record's line (RE-371, held to the same samples' 2024 saves), beams along their axes, stair runs and tread landings (a monolithic landing stays its box), and floors, ceilings and slabs drawn from their sketch lines (RE-341; held to the same project's 2024 and 2025 saves, which cannot catch an error those saves share, and not scored against a Revit export except for one stair flight; quantities and property sets of those bodies are not compared), and roofs by extrusion as their sketch's section, as on 2025 (RE-458; held to the same project's 2025 save, which cannot catch an error it shares, and not scored against a Revit export, none of a 2026 or 2027 save existing here). A roof there is drawn from its saved mesh where all of the mesh decodes ([#1191](https://github.com/DrunkOnJava/rvt-rs/issues/1191), and [#1612](https://github.com/DrunkOnJava/rvt-rs/issues/1612) for one drawn as the level block of its sketch outline), and keeps the record-box solve where it does not, without its slope: a sloped roof can still be drawn as its outline at the record box's full height, a level block, or as its box, and no 2026 or 2027 scorer checks it.
   - **Shafts:** a shaft opening is cut from floors, ceilings and roofs on 2024 only (RE-345); on 2025 to 2027 they stay whole and the export counts the shafts.
   - **Saved meshes, from Revit 2023:** every element that would be a box (doors, windows, furniture, fixtures, equipment and the rest) is drawn from Revit's saved mesh where that decodes whole, and from 2024 so are the walls that embed a curtain wall where Revit raised their base (RE-340). `--no-saved-meshes` keeps the boxes, which reading every one's saved graphics costs 1.04 to 1.92 times the time and 1.04 to 1.69 times the peak memory of 0.17.0 on Autodesk's samples of Revit 2023 to 2027 (the BIM4LCA office as built from 21.2 s and 913 MiB to 24.3 s and 944 MiB, Measure run [43152271314][] (kept: [timing table][kept-1]), [#1694](https://github.com/DrunkOnJava/rvt-rs/issues/1694)).
+  - **Exact-only Hermite Saved meshes (experimental):** the default exporter
+    refuses them. Setting both `RVT_2085_HERMITE_RECOVERY` and
+    `RVT_2085_EXACT_HERMITE_RECOVERY` adds a deliberately narrow research
+    route. It admits a body only when all Saved graphics are complete and
+    bounded, the whole emitted Saved mesh's finite consistently wound
+    triangles form an edge-manifold with a balanced directed boundary network
+    in every connected component, the element has one
+    `partition_element_record_bbox` body, and all six
+    world-AABB coordinates agree within 10 mm. This is not a vertex-manifold
+    or watertightness claim: measured reference surfaces can meet at a welded
+    boundary vertex more than once. Accepted bodies carry the versioned
+    `ExactHermiteRecovery` property (and glTF `bodyRecovery` extra); rejected
+    bodies keep their fallback and refusal. In the measured local set, the
+    AABB gate selected exactly 4 of 37 topology-qualified candidates (three
+    roofs and one building-element proxy); all four passed the element-level
+    comparison with non-distributed ODA reference exports. The other 33 were
+    refused with a maximum six-coordinate AABB delta of at least 0.049 m.
+    This does not establish general Revit geometry, measurement, or clash
+    accuracy.
   - `--family-extrusions` (opt-in; implies `--saved-meshes`) draws an instance whose family's extrusions reproduce its mesh from them, as extruded profiles; an arc is written as the arc, whatever its radius.
 - `rvt-elements` and Python list each element's saved parameters on Revit 2023 to 2027 files, experimentally on 2015 to 2022 ones and not on 2008 to 2014, but built-in parameters have no name, and only `rvt-ifc --revit-property-sets` writes the rest into IFC.
 - Family files give metadata, previews and types. One visible positive revolution in a standalone Revit 2020 family can also export as an analytic IFC solid (experimental): six synthetic rectangular/circular files are measured locally against native references, including partial and tilted sweeps ([RE-394](reports/element-framing/RE-394-analytic-family-revolutions.md)). This does not establish general family geometry or project-instance placement. Template files (`.rte`, `.rft`) are not measured, because no template is in any corpus.

@@ -38,12 +38,22 @@ pub const CIRCLE_SEGMENTS: usize = 24;
 /// [`exact_section`] returns `None`.
 pub const MAX_TRIANGULATED_POINTS: usize = 2048;
 
-/// A triangle mesh. Triangles wind counter-clockwise seen from outside.
+/// A triangle mesh. Single-sided triangles wind counter-clockwise seen from
+/// outside; [`Mesh::double_sided`] marks meshes whose outward winding is not
+/// known and whose two sides must both be drawn.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Mesh {
     pub vertices: Vec<[f64; 3]>,
     pub triangles: Vec<[u32; 3]>,
+    /// Both sides of every triangle are visible. Consumers with a native
+    /// two-sided material (glTF, for example) keep one triangle copy and set
+    /// that material flag instead of appending the reverse winding.
+    pub double_sided: bool,
+    /// Opposite windings have already been materialised over disjoint vertex
+    /// copies. A renderer must keep the material single-sided or transparent
+    /// faces would draw and blend both explicit copies twice.
+    pub materialized_two_sided: bool,
 }
 
 impl Mesh {
@@ -52,10 +62,29 @@ impl Mesh {
         self.triangles.is_empty()
     }
 
-    fn append(&mut self, other: Mesh) {
+    fn append(&mut self, mut other: Mesh) {
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        if other.is_empty() {
+            return;
+        }
+        // One material-level flag cannot describe a compound containing both
+        // a closed, single-sided solid and a face set whose winding is not
+        // known. In that mixed case only, materialise the reverse winding of
+        // the two-sided component before the vertex/index streams are joined.
+        if self.double_sided != other.double_sided {
+            self.materialize_two_sided();
+            other.materialize_two_sided();
+        }
+        // Materialising a two-sided component duplicates its vertices, so the
+        // append offset must be read only after the mixed-component handling.
         let Ok(base) = u32::try_from(self.vertices.len()) else {
             return;
         };
+        self.double_sided |= other.double_sided;
+        self.materialized_two_sided |= other.materialized_two_sided;
         self.vertices.extend(other.vertices);
         self.triangles.extend(
             other
@@ -65,12 +94,55 @@ impl Mesh {
         );
     }
 
-    /// Every triangle also wound the other way, for a shape whose
-    /// orientation is not known.
+    /// Mark a shape whose orientation is not known for two-sided drawing.
+    /// Keeping one triangle copy avoids doubling geometry for formats such as
+    /// glTF that express the same rendering rule on the material.
     fn two_sided(mut self) -> Mesh {
-        let reversed: Vec<[u32; 3]> = self.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect();
-        self.triangles.extend(reversed);
+        self.double_sided = true;
         self
+    }
+
+    /// Turn the material-level two-sided rule into explicit reverse-wound
+    /// triangles over a disjoint vertex copy. Used only when a mixed compound
+    /// cannot carry that rule for one component without changing another
+    /// component's culling semantics. The separate vertices keep generated
+    /// normals from cancelling between the two opposite windings.
+    fn materialize_two_sided(&mut self) {
+        if !self.double_sided {
+            return;
+        }
+        let original_len = self.vertices.len();
+        let Ok(base) = u32::try_from(original_len) else {
+            return;
+        };
+        let Some(combined_len) = original_len.checked_mul(2) else {
+            return;
+        };
+        if combined_len > u32::MAX as usize {
+            return;
+        }
+        let mut reversed = Vec::with_capacity(self.triangles.len());
+        for &[a, b, c] in &self.triangles {
+            if [a, b, c]
+                .iter()
+                .any(|&index| index as usize >= original_len)
+            {
+                return;
+            }
+            let (Some(a), Some(b), Some(c)) = (
+                a.checked_add(base),
+                b.checked_add(base),
+                c.checked_add(base),
+            ) else {
+                return;
+            };
+            reversed.push([a, c, b]);
+        }
+        let duplicate = self.vertices.clone();
+        self.vertices.extend(duplicate);
+        self.triangles.extend(reversed);
+        self.double_sided = false;
+        self.materialized_two_sided = true;
     }
 }
 
@@ -1407,6 +1479,8 @@ pub fn solid_mesh(shape: &SolidShape) -> Option<Mesh> {
             let mesh = Mesh {
                 vertices: vertices_feet.clone(),
                 triangles,
+                double_sided: false,
+                materialized_two_sided: false,
             };
             (!mesh.is_empty()).then(|| mesh.two_sided())
         }
