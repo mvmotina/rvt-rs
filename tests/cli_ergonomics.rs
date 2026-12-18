@@ -453,6 +453,25 @@ fn every_cli_help_shows_examples() {
         inspect_help.contains("--large-model"),
         "rvt-inspect --help does not expose the large-model preset:\n{inspect_help}"
     );
+
+    let elements = run(env!("CARGO_BIN_EXE_rvt-elements"), &["--help".as_ref()]);
+    let elements_help = String::from_utf8_lossy(&elements.stdout);
+    for flag in ["--element-id", "--large-model", "--max-stream-bytes"] {
+        assert!(
+            elements_help.contains(flag),
+            "rvt-elements --help does not expose {flag}:\n{elements_help}"
+        );
+    }
+    let zero_id = run(
+        env!("CARGO_BIN_EXE_rvt-elements"),
+        &[
+            "missing.rvt".as_ref(),
+            "--element-id".as_ref(),
+            "0".as_ref(),
+        ],
+    );
+    assert_eq!(zero_id.status.code(), Some(2));
+    assert!(stderr(&zero_id).contains("invalid value"));
 }
 
 /// `rvt-schema family.rfa --json | head` closes stdout long before the

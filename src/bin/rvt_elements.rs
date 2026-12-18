@@ -13,7 +13,8 @@ use rvt::walker::{
     iter_elements_with_control,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -23,7 +24,8 @@ use std::path::PathBuf;
     about = "Dump production decoded elements or class counts as JSON",
     after_help = "Examples:\n  \
         rvt-elements model.rvt --counts\n  \
-        rvt-elements model.rvt --min-confidence 0.55 > elements.json"
+        rvt-elements model.rvt --min-confidence 0.55 > elements.json\n  \
+        rvt-elements model.rvt --element-id 12345 --large-model > properties.json"
 )]
 struct Cli {
     /// Path to a `.rvt` / `.rfa` / `.rte` / `.rft` file.
@@ -32,6 +34,16 @@ struct Cli {
     /// Emit `{total, by_class}` instead of the full element list.
     #[arg(long)]
     counts: bool,
+
+    /// Read saved instance and inherited type parameters only for this
+    /// ElementId. Repeat the flag to request more than one element. This
+    /// selection-only path skips the production element walker.
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["counts", "no_typed", "min_confidence", "progress"]
+    )]
+    element_id: Vec<NonZeroU64>,
 
     /// Omit the `typed` projection (the typed view of the decoded classes) on each element.
     #[arg(long)]
@@ -48,6 +60,18 @@ struct Cli {
     /// Useful on large project files where the walker runs for a while.
     #[arg(long)]
     progress: bool,
+
+    /// Raise the safe stream and inflate caps for large project models.
+    #[arg(long)]
+    large_model: bool,
+
+    /// Maximum stored bytes accepted for one stream.
+    #[arg(long, value_name = "BYTES")]
+    max_stream_bytes: Option<u64>,
+
+    /// Maximum decompressed bytes accepted for one gzip member.
+    #[arg(long, value_name = "BYTES")]
+    max_inflate_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -89,7 +113,18 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    let mut rf = RevitFile::open(&cli.file)?;
+    let mut rf = RevitFile::open_with_limits(
+        &cli.file,
+        rvt::cli::open_limits(cli.max_stream_bytes, cli.max_inflate_bytes, cli.large_model),
+    )?;
+
+    if !cli.element_id.is_empty() {
+        let ids: BTreeSet<u64> = cli.element_id.into_iter().map(NonZeroU64::get).collect();
+        let out = rvt::elements::parameters::saved_parameters_by_ids(&mut rf, &ids)?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
     let control = if cli.progress {
         rvt::control::WalkerControl::new().with_progress(|event| {
             let total = event.total.map(|t| format!("/{t}")).unwrap_or_default();
@@ -98,10 +133,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     } else {
         rvt::control::WalkerControl::new()
     };
+    let mut walker_limits = WalkerLimits::default();
+    if cli.large_model {
+        walker_limits.max_scan_bytes = rvt::cli::LARGE_MODEL_MAX_INFLATE_BYTES;
+    }
     let elements: Vec<DecodedElement> = iter_elements_with_control(
         &mut rf,
         PRODUCTION_ELEMENT_MIN_SCORE,
-        WalkerLimits::default(),
+        walker_limits,
         &control,
     )?
     .filter(|e| e.meets_confidence(cli.min_confidence))

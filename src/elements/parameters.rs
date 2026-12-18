@@ -14,6 +14,8 @@
 
 use super::level::normalise_field_name;
 use crate::walker::{DecodedElement, InstanceField};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Tracker: L5B-54.
 // AProperty* value-carrier classes. Each Revit element's
@@ -418,6 +420,71 @@ pub fn saved_parameters_lossy(
             crate::parse_mode::Decoded::partial(SavedParameters::default(), diagnostics)
         }
     }
+}
+
+/// Version of the compact, selection-only saved-parameter JSON contract.
+pub const SAVED_PARAMETERS_BY_ID_SCHEMA_VERSION: u32 = 1;
+
+/// Saved parameters for explicitly requested ElementIds.
+///
+/// This is the native equivalent of the viewer's `savedParameters` WASM
+/// binding. It deliberately does not run the production element walker: a
+/// viewer already has stable ElementIds in the scene and should read only the
+/// selected records and the type/family/material records needed to name their
+/// values. Map keys are decimal strings so JSON preserves every id exactly.
+#[derive(Debug, Serialize)]
+pub struct SavedParametersById {
+    pub schema_version: u32,
+    pub release: u32,
+    pub release_read: bool,
+    pub release_experimental: bool,
+    pub releases_read: [u32; 2],
+    pub releases_measured: [u32; 2],
+    pub elements: BTreeMap<String, Vec<serde_json::Value>>,
+    pub unresolved_family_slots: usize,
+    pub instance_parameters_without_value: usize,
+}
+
+/// Read saved instance and inherited type parameters only for `ids`.
+///
+/// Revit 2015 to 2022 are readable but experimental; 2023 to 2027 are the
+/// releases measured by the native document reader. A release outside the
+/// readable range returns an empty `elements` map with `release_read=false`.
+pub fn saved_parameters_by_ids(
+    file: &mut crate::RevitFile,
+    ids: &BTreeSet<u64>,
+) -> anyhow::Result<SavedParametersById> {
+    let release = file.layout_release()?;
+    let releases_read = crate::native_document::NATIVE_RELEASES;
+    let measured = crate::native_document::Options::default().releases;
+    let release_read = releases_read.contains(&release);
+    let read = if release_read {
+        crate::native_element_parameters::read(file, ids)?
+    } else {
+        crate::native_element_parameters::ElementParameters::default()
+    };
+    let elements = read
+        .elements
+        .iter()
+        .map(|(id, parameters)| {
+            let entries = parameters
+                .iter()
+                .filter_map(|parameter| serde_json::to_value(parameter).ok())
+                .collect();
+            (id.to_string(), entries)
+        })
+        .collect();
+    Ok(SavedParametersById {
+        schema_version: SAVED_PARAMETERS_BY_ID_SCHEMA_VERSION,
+        release,
+        release_read,
+        release_experimental: release_read && !measured.contains(&release),
+        releases_read: [*releases_read.start(), *releases_read.end()],
+        releases_measured: [*measured.start(), *measured.end()],
+        elements,
+        unresolved_family_slots: read.unresolved_family_slots,
+        instance_parameters_without_value: read.instance_parameters_without_value,
+    })
 }
 
 fn vector_to_f64_3(components: &[InstanceField]) -> Option<[f64; 3]> {
