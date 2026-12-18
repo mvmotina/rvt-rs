@@ -40,6 +40,17 @@ struct Cli {
     /// the report can be posted publicly.
     #[arg(long, conflicts_with = "no_redact")]
     anonymize: bool,
+    /// Maximum bytes of one stream read from the file (default 256 MiB).
+    #[arg(long, value_name = "BYTES")]
+    max_stream_bytes: Option<u64>,
+    /// Maximum inflated bytes of one compressed member (default 256 MiB).
+    #[arg(long, value_name = "BYTES")]
+    max_inflate_bytes: Option<usize>,
+    /// Raise the stream, inflate and walker-scan limits for large models:
+    /// streams up to 2 GiB, 8 GiB inflated. A model whose largest partition
+    /// is 1 GiB stored needs several GB of memory.
+    #[arg(long)]
+    large_model: bool,
     /// Maximum decompressed Global/Latest / Partitions bytes scanned.
     #[arg(long)]
     max_walker_scan_bytes: Option<usize>,
@@ -156,6 +167,7 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
         &cli.file,
         !cli.no_redact,
         cli.anonymize,
+        rvt::cli::open_limits(cli.max_stream_bytes, cli.max_inflate_bytes, cli.large_model),
         walker_limits_from_cli(cli),
     )?;
     if cli.json {
@@ -170,10 +182,11 @@ fn build_report(
     path: &std::path::Path,
     redact: bool,
     anonymize: bool,
+    open_limits: rvt::reader::OpenLimits,
     walker_limits: WalkerLimits,
 ) -> anyhow::Result<InspectReport> {
     let file_size_bytes = std::fs::metadata(path)?.len();
-    let mut rf = RevitFile::open(path)?;
+    let mut rf = RevitFile::open_with_limits(path, open_limits)?;
     let mut summary = rf.summarize_lossy()?.value;
     if redact {
         redact_summary(&mut summary);
@@ -628,7 +641,11 @@ fn print_human_report(report: &InspectReport) {
 fn walker_limits_from_cli(cli: &Cli) -> WalkerLimits {
     let defaults = WalkerLimits::default();
     WalkerLimits {
-        max_scan_bytes: cli.max_walker_scan_bytes.unwrap_or(defaults.max_scan_bytes),
+        max_scan_bytes: cli.max_walker_scan_bytes.unwrap_or(if cli.large_model {
+            rvt::cli::LARGE_MODEL_MAX_INFLATE_BYTES
+        } else {
+            defaults.max_scan_bytes
+        }),
         max_candidates: cli.max_walker_candidates.unwrap_or(defaults.max_candidates),
         max_trial_offsets: cli
             .max_walker_trial_offsets

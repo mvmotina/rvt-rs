@@ -446,6 +446,13 @@ fn every_cli_help_shows_examples() {
             "{bin} --help has no examples:\n{help}"
         );
     }
+
+    let inspect = run(env!("CARGO_BIN_EXE_rvt-inspect"), &["--help".as_ref()]);
+    let inspect_help = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        inspect_help.contains("--large-model"),
+        "rvt-inspect --help does not expose the large-model preset:\n{inspect_help}"
+    );
 }
 
 /// `rvt-schema family.rfa --json | head` closes stdout long before the

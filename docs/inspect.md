@@ -14,6 +14,18 @@ rvt-inspect model.rvt
 rvt-inspect model.rvt --json
 ```
 
+For a project whose partition is larger than the default 256 MiB stream
+limit, reopen it with the same large-model preset as the exporters:
+
+```bash
+rvt-inspect large-model.rvt --large-model --json
+```
+
+`--large-model` permits streams up to 2 GiB, raises the inflate and walker-scan
+limits, and can require several GiB of memory. `--max-stream-bytes` and
+`--max-inflate-bytes` override its individual open limits when a more specific
+budget is needed.
+
 The report answers:
 
 | Section | Meaning |
